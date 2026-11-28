@@ -355,6 +355,18 @@ cc_test(
 )
 
 cc_test(
+    name = "coding_framework_test",
+    size = "medium",
+    timeout = "moderate",
+    srcs = ["coding/coding_framework_test.cpp"],
+    deps = [
+        "//xgalois",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "bigint_test",
     size = "medium",
     timeout = "moderate",
@@ -596,6 +608,7 @@ test_suite(
         ":algebraic_property_test",
         ":bigint_test",
         ":channel_test",
+        ":coding_framework_test",
         ":coding_test",
         ":concepts_snf_test",
         ":conv_turbo_test",

@@ -124,8 +124,12 @@ jobs:
           /tmp/xgalois_consumer/build/consumer
 
   sanitizers:
-    name: Sanitizers (ASan & UBSan, C++20)
+    name: Sanitizers (${{ matrix.sanitizer }}, C++20)
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [asan, ubsan, tsan]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -134,16 +138,74 @@ jobs:
         uses: bazel-contrib/setup-bazel@0.11.0
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-sanitizers
+          disk-cache: ${{ github.workflow }}-sanitizers-${{ matrix.sanitizer }}
           repository-cache: true
 
-      - name: Run tests with ASan
-        run: |
-          bazel test --cxxopt=-std=c++20 --config=asan //test:galois_field_tests --test_output=errors
+      # Ubuntu 24.04 kernels use high mmap ASLR entropy, which breaks TSan's
+      # shadow-memory layout ("unexpected memory mapping"). Lower it for TSan.
+      - name: Reduce ASLR entropy for TSan
+        if: matrix.sanitizer == 'tsan'
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
 
-      - name: Run tests with UBSan
+      - name: Run tests with ${{ matrix.sanitizer }}
         run: |
-          bazel test --cxxopt=-std=c++20 --config=ubsan //test:galois_field_tests --test_output=errors
+          bazel test --cxxopt=-std=c++20 --config=${{ matrix.sanitizer }} \
+            //test:galois_field_tests --test_output=errors
+
+  coverage:
+    name: Line Coverage (GCC + gcovr)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install gcovr
+        run: pip install gcovr
+
+      - name: Configure CMake with coverage instrumentation
+        run: |
+          cmake -B build-cov \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DCMAKE_CXX_FLAGS="--coverage -O0" \
+            -DCMAKE_EXE_LINKER_FLAGS="--coverage" \
+            -DXGALOIS_BUILD_TESTS=ON \
+            -DXGALOIS_BUILD_EXAMPLES=OFF
+
+      - name: Build tests
+        run: cmake --build build-cov --parallel 2
+
+      - name: Run tests
+        run: ctest --test-dir build-cov --output-on-failure --parallel "$(nproc)"
+
+      - name: Generate coverage report
+        run: |
+          mkdir -p coverage
+          gcovr --root . --filter 'xgalois/' \
+            --gcov-ignore-parse-errors=negative_hits.warn_once_per_file \
+            --merge-mode-functions=separate \
+            --txt coverage/summary.txt \
+            --html-details coverage/index.html \
+            --cobertura coverage/cobertura.xml \
+            --print-summary build-cov | tee coverage/totals.txt
+          {
+            echo '## Line coverage (xgalois/)'
+            echo '```'
+            cat coverage/totals.txt
+            echo '```'
+            echo '<details><summary>Per-file</summary>'
+            echo
+            echo '```'
+            cat coverage/summary.txt
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage/
 
   clang-format:
     name: Clang-Format Check

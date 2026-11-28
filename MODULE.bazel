@@ -5,7 +5,7 @@ Pure Bzlmod configuration compatible with Bazel 8 and 9.
 
 module(
     name = "xgalois",
-    version = "0.1.0",
+    version = "1.0.0",
 )
 
 bazel_dep(name = "rules_cc", version = "0.2.17")
