@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "xgalois/simd/lut_types.hpp"
+
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define XGALOIS_SIMD_HAS_AVX2 1
@@ -305,6 +307,83 @@ __attribute__((target("avx2"))) inline void Gf28LutFmaArray(
     const uint8_t v = src_ptr[i];
     dst_ptr[i] = static_cast<uint8_t>(dst_ptr[i] ^ lo[v & 0x0Fu] ^ hi[v >> 4]);
   }
+}
+
+namespace detail {
+
+// dst[i] (^)= c * src[i] for 16-bit elements using split-nibble byte tables
+// (see xg::simd::Gf216NibbleLuts). Each 16-bit lane is split into four
+// nibbles held in the low byte of the lane (high byte 0, which maps to
+// table entry 0 == 0), so one in-lane VPSHUFB per table yields the low or high
+// byte of a partial product.
+template <bool kAccumulate>
+__attribute__((target("avx2"))) inline void Gf216LutApply(
+    uint16_t* dst, const uint16_t* src, std::size_t n,
+    const Gf216NibbleLuts& luts) {
+  __m256i t_lo[4];
+  __m256i t_hi[4];
+  for (std::size_t k = 0; k < 4; ++k) {
+    t_lo[k] = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(luts[k].data())));
+    t_hi[k] = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(luts[4 + k].data())));
+  }
+  const __m256i mask = _mm256_set1_epi16(0x000F);
+
+  std::size_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const __m256i v =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    const __m256i n0 = _mm256_and_si256(v, mask);
+    const __m256i n1 = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+    const __m256i n2 = _mm256_and_si256(_mm256_srli_epi16(v, 8), mask);
+    const __m256i n3 = _mm256_srli_epi16(v, 12);
+    const __m256i lo =
+        _mm256_xor_si256(_mm256_xor_si256(_mm256_shuffle_epi8(t_lo[0], n0),
+                                          _mm256_shuffle_epi8(t_lo[1], n1)),
+                         _mm256_xor_si256(_mm256_shuffle_epi8(t_lo[2], n2),
+                                          _mm256_shuffle_epi8(t_lo[3], n3)));
+    const __m256i hi =
+        _mm256_xor_si256(_mm256_xor_si256(_mm256_shuffle_epi8(t_hi[0], n0),
+                                          _mm256_shuffle_epi8(t_hi[1], n1)),
+                         _mm256_xor_si256(_mm256_shuffle_epi8(t_hi[2], n2),
+                                          _mm256_shuffle_epi8(t_hi[3], n3)));
+    __m256i prod = _mm256_or_si256(lo, _mm256_slli_epi16(hi, 8));
+    if constexpr (kAccumulate) {
+      prod = _mm256_xor_si256(
+          prod, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i)));
+    }
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), prod);
+  }
+  for (; i < n; ++i) {
+    const uint16_t prod = Gf216LutLookup(src[i], luts);
+    dst[i] = kAccumulate ? static_cast<uint16_t>(dst[i] ^ prod) : prod;
+  }
+}
+
+}  // namespace detail
+
+// GF(2^16) split-nibble table kernels (any m <= 16, any modulus; tables are
+// built by the caller):
+//   Gf216LutMulArray: dst[i]  = c * src[i]
+//   Gf216LutFmaArray: dst[i] ^= c * src[i]
+// dst may alias src.
+__attribute__((target("avx2"))) inline void Gf216LutMulArray(
+    std::span<uint16_t> dst, std::span<const uint16_t> src,
+    const Gf216NibbleLuts& luts) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf216LutMulArray: span sizes must match");
+  }
+  detail::Gf216LutApply<false>(dst.data(), src.data(), dst.size(), luts);
+}
+
+__attribute__((target("avx2"))) inline void Gf216LutFmaArray(
+    std::span<uint16_t> dst, std::span<const uint16_t> src,
+    const Gf216NibbleLuts& luts) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf216LutFmaArray: span sizes must match");
+  }
+  detail::Gf216LutApply<true>(dst.data(), src.data(), dst.size(), luts);
 }
 
 __attribute__((target("avx2,pclmul"))) inline void Gf128MulArray(

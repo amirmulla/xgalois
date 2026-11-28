@@ -321,6 +321,100 @@ TEST(SimdKernelsTest, Gf28LutMulAndFmaMatchReferenceAcrossSupportedIsas) {
   }
 }
 
+TEST(SimdKernelsTest, Gf216LutMulAndFmaMatchBitSerialReference) {
+  // Independent bit-serial GF(2^16) multiply modulo `poly` (bit 16 set).
+  const auto mul16 = [](uint16_t a, uint16_t b, uint32_t poly) {
+    uint32_t acc = 0;
+    uint32_t x = a;
+    for (int bit = 0; bit < 16; ++bit) {
+      if ((b >> bit) & 1u) {
+        acc ^= x;
+      }
+      x <<= 1;
+      if (x & 0x10000u) {
+        x ^= poly;
+      }
+    }
+    return static_cast<uint16_t>(acc);
+  };
+  const auto build_luts = [&](uint16_t c, uint32_t poly) {
+    xg::simd::Gf216NibbleLuts luts{};
+    for (std::size_t k = 0; k < 4; ++k) {
+      for (unsigned i = 0; i < 16; ++i) {
+        const uint16_t p = mul16(static_cast<uint16_t>(i << (4 * k)), c, poly);
+        luts[k][i] = static_cast<uint8_t>(p & 0xFFu);
+        luts[4 + k][i] = static_cast<uint8_t>(p >> 8);
+      }
+    }
+    return luts;
+  };
+
+  for (IsaLevel level : SupportedIsaLevels()) {
+    SCOPED_TRACE(std::string(IsaLevelName(level)));
+    ScopedIsaOverride guard(level);
+
+    for (uint32_t poly : {0x1100Bu, 0x1002Du}) {
+      std::mt19937_64 rng(0xF16F16ULL ^ poly);
+      std::vector<uint16_t> multipliers = {0x0000, 0x0001, 0x0002, 0x8000,
+                                           0xFFFF};
+      for (int i = 0; i < 27; ++i) {
+        multipliers.push_back(static_cast<uint16_t>(rng()));
+      }
+      for (uint16_t c : multipliers) {
+        const auto luts = build_luts(c, poly);
+        for (std::size_t n : kTestSizes) {
+          std::vector<uint16_t> src_buf(n + 2);
+          std::vector<uint16_t> acc_buf(n + 2);
+          for (std::size_t i = 0; i < n + 2; ++i) {
+            src_buf[i] = static_cast<uint16_t>(rng());
+            acc_buf[i] = static_cast<uint16_t>(rng());
+          }
+          const std::span<const uint16_t> src(src_buf.data() + 1, n);
+
+          std::vector<uint16_t> expected_mul(n);
+          std::vector<uint16_t> expected_fma(acc_buf.begin() + 1,
+                                             acc_buf.begin() + 1 + n);
+          for (std::size_t i = 0; i < n; ++i) {
+            expected_mul[i] = mul16(src[i], c, poly);
+            expected_fma[i] =
+                static_cast<uint16_t>(expected_fma[i] ^ expected_mul[i]);
+          }
+
+          std::vector<uint16_t> mul_buf(n + 2, 0xEEEE);
+          const std::span<uint16_t> mul(mul_buf.data() + 1, n);
+          xg::simd::Gf216LutMulArray(mul, src, luts);
+          ASSERT_EQ(std::vector<uint16_t>(mul.begin(), mul.end()), expected_mul)
+              << "poly=0x" << std::hex << poly << " c=0x" << c << std::dec
+              << " n=" << n;
+          EXPECT_EQ(mul_buf[0], 0xEEEE);
+          EXPECT_EQ(mul_buf[n + 1], 0xEEEE);
+
+          std::vector<uint16_t> fma_buf = acc_buf;
+          const std::span<uint16_t> fma(fma_buf.data() + 1, n);
+          xg::simd::Gf216LutFmaArray(fma, src, luts);
+          ASSERT_EQ(std::vector<uint16_t>(fma.begin(), fma.end()), expected_fma)
+              << "poly=0x" << std::hex << poly << " c=0x" << c << std::dec
+              << " n=" << n;
+          EXPECT_EQ(fma_buf[0], acc_buf[0]);
+          EXPECT_EQ(fma_buf[n + 1], acc_buf[n + 1]);
+
+          std::vector<uint16_t> in_place(src.begin(), src.end());
+          xg::simd::Gf216LutMulArray(in_place, in_place, luts);
+          ASSERT_EQ(in_place, expected_mul);
+        }
+      }
+    }
+
+    const xg::simd::Gf216NibbleLuts zeros{};
+    std::vector<uint16_t> v1(16, 1);
+    std::vector<uint16_t> v2(15, 1);
+    EXPECT_THROW(xg::simd::Gf216LutMulArray(v2, v1, zeros),
+                 std::invalid_argument);
+    EXPECT_THROW(xg::simd::Gf216LutFmaArray(v2, v1, zeros),
+                 std::invalid_argument);
+  }
+}
+
 TEST(SimdKernelsTest, Gf28MulArrayExhaustiveAndTailSizesOn0x11DAnd0x11B) {
   for (IsaLevel level : SupportedIsaLevels()) {
     SCOPED_TRACE(std::string(IsaLevelName(level)));

@@ -13,6 +13,7 @@
 #include "xgalois/simd/kernels_avx2.hpp"
 #include "xgalois/simd/kernels_avx512.hpp"
 #include "xgalois/simd/kernels_neon.hpp"
+#include "xgalois/simd/lut_types.hpp"
 
 namespace xg {
 namespace simd {
@@ -386,6 +387,30 @@ inline void Gf28LutFmaArray(std::span<uint8_t> dst,
   }
 }
 
+inline void Gf216LutMulArray(std::span<uint16_t> dst,
+                             std::span<const uint16_t> src,
+                             const Gf216NibbleLuts& luts) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf216LutMulArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  for (std::size_t i = 0; i < n; ++i) {
+    dst[i] = Gf216LutLookup(src[i], luts);
+  }
+}
+
+inline void Gf216LutFmaArray(std::span<uint16_t> dst,
+                             std::span<const uint16_t> src,
+                             const Gf216NibbleLuts& luts) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf216LutFmaArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  for (std::size_t i = 0; i < n; ++i) {
+    dst[i] = static_cast<uint16_t>(dst[i] ^ Gf216LutLookup(src[i], luts));
+  }
+}
+
 }  // namespace scalar
 
 // Top-level runtime-dispatched entrypoints in xg::simd.
@@ -565,6 +590,52 @@ inline void Gf28LutFmaArray(std::span<uint8_t> dst,
 #endif
     default:
       scalar::Gf28LutFmaArray(dst, src, lo, hi);
+      return;
+  }
+}
+
+// GF(2^16) split-nibble table kernels (see Gf216NibbleLuts). AVX-512 hosts
+// use the AVX2 kernel.
+inline void Gf216LutMulArray(std::span<uint16_t> dst,
+                             std::span<const uint16_t> src,
+                             const Gf216NibbleLuts& luts) {
+  switch (GetActiveIsaLevel()) {
+#if XGALOIS_SIMD_HAS_AVX2
+    case IsaLevel::kAvx512Gfni:
+    case IsaLevel::kAvx2:
+      avx2::Gf216LutMulArray(dst, src, luts);
+      return;
+#endif
+#if XGALOIS_SIMD_HAS_NEON
+    case IsaLevel::kNeonPmull:
+    case IsaLevel::kNeon:
+      neon::Gf216LutMulArray(dst, src, luts);
+      return;
+#endif
+    default:
+      scalar::Gf216LutMulArray(dst, src, luts);
+      return;
+  }
+}
+
+inline void Gf216LutFmaArray(std::span<uint16_t> dst,
+                             std::span<const uint16_t> src,
+                             const Gf216NibbleLuts& luts) {
+  switch (GetActiveIsaLevel()) {
+#if XGALOIS_SIMD_HAS_AVX2
+    case IsaLevel::kAvx512Gfni:
+    case IsaLevel::kAvx2:
+      avx2::Gf216LutFmaArray(dst, src, luts);
+      return;
+#endif
+#if XGALOIS_SIMD_HAS_NEON
+    case IsaLevel::kNeonPmull:
+    case IsaLevel::kNeon:
+      neon::Gf216LutFmaArray(dst, src, luts);
+      return;
+#endif
+    default:
+      scalar::Gf216LutFmaArray(dst, src, luts);
       return;
   }
 }

@@ -1084,7 +1084,7 @@ class GaloisFieldBinaryExtension : public GaloisFieldBase<ElementType> {
     if constexpr (std::is_same_v<ElementType, uint8_t>) {
       ScalarMulNibbleU8(dst, a, scalar);
     } else if constexpr (std::is_same_v<ElementType, uint16_t>) {
-      if (n >= 64) {
+      if (n >= kNibbleU16MinLength) {
         ScalarMulNibbleU16(dst, a, scalar);
       } else {
         ElementType *out = dst.data();
@@ -1119,7 +1119,7 @@ class GaloisFieldBinaryExtension : public GaloisFieldBase<ElementType> {
     if constexpr (std::is_same_v<ElementType, uint8_t>) {
       FmaNibbleU8(dst, a, scalar);
     } else if constexpr (std::is_same_v<ElementType, uint16_t>) {
-      if (n >= 64) {
+      if (n >= kNibbleU16MinLength) {
         FmaNibbleU16(dst, a, scalar);
       } else {
         ElementType *out = dst.data();
@@ -1633,23 +1633,58 @@ class GaloisFieldBinaryExtension : public GaloisFieldBase<ElementType> {
   // Bulk work is routed through the runtime-dispatched xg::simd kernels
   // (AVX-512 GFNI affine for m == 8, AVX2 / NEON byte shuffles otherwise, and
   // a portable scalar loop as fallback), so no -m flags are required.
+
+  // Returns basis[j] = scalar * x^j for j < min(m, 16) (0 elsewhere), computed
+  // by repeated multiplication by x. Only valid for m <= 16 (8- and 16-bit
+  // storage), where `irreducible_poly_` holds the modulus including bit m.
+  std::array<uint16_t, 16> MulByPowersOfX(uint16_t scalar) const noexcept {
+    std::array<uint16_t, 16> basis{};
+    const uint32_t top = uint32_t{1} << m_;
+    const uint32_t poly = static_cast<uint32_t>(irreducible_poly_);
+    uint32_t v = scalar;
+    for (size_t j = 0; j < 16 && j < m_; ++j) {
+      basis[j] = static_cast<uint16_t>(v);
+      v <<= 1;
+      if (v & top) {
+        v ^= poly;
+      }
+    }
+    return basis;
+  }
+
+  // Fills table[i] = XOR of basis[b] over the set bits b of the nibble i, i.e.
+  // scalar * (i << shift) by linearity, using one XOR per entry.
+  static void FillNibbleTable(const std::array<uint16_t, 16> &basis,
+                              size_t shift, uint16_t table[16]) noexcept {
+    table[0] = 0;
+    for (unsigned i = 1; i < 16; ++i) {
+      const unsigned low_bit = static_cast<unsigned>(std::countr_zero(i));
+      table[i] =
+          static_cast<uint16_t>(table[i & (i - 1)] ^ basis[shift + low_bit]);
+    }
+  }
+
+  // 4-bit split nibble lookup tables for GF(2^m) in uint8_t:
+  // lo[i] = scalar * i, hi[i] = scalar * (i << 4). Bits at or above m
+  // contribute 0 (they never occur in valid elements).
   void BuildNibbleTablesU8(uint8_t scalar, uint8_t lo[16],
                            uint8_t hi[16]) const noexcept {
-    lo[0] = 0;
-    hi[0] = 0;
-    for (uint8_t k = 1; k < 16; ++k) {
-      lo[k] = (static_cast<uint64_t>(k) <= group_order_) ? MulFast(k, scalar)
-                                                         : uint8_t{0};
-      const uint8_t hi_val = static_cast<uint8_t>(k << 4);
-      hi[k] = (static_cast<uint64_t>(hi_val) <= group_order_)
-                  ? MulFast(hi_val, scalar)
-                  : uint8_t{0};
+    const auto basis = MulByPowersOfX(scalar);
+    uint16_t t_lo[16];
+    uint16_t t_hi[16];
+    FillNibbleTable(basis, 0, t_lo);
+    FillNibbleTable(basis, 4, t_hi);
+    for (size_t i = 0; i < 16; ++i) {
+      lo[i] = static_cast<uint8_t>(t_lo[i]);
+      hi[i] = static_cast<uint8_t>(t_hi[i]);
     }
   }
 
   // Below this length, building the 32-entry nibble tables costs more than
   // multiplying element-wise.
   static constexpr size_t kNibbleMinLength = 16;
+  // Same for 16-bit storage, whose 8 byte tables need 60 multiplications.
+  static constexpr size_t kNibbleU16MinLength = 64;
 
   // True when the AVX-512 GFNI affine kernel can be used: it handles any
   // degree-8 reduction polynomial and beats the nibble shuffle.
@@ -1697,52 +1732,34 @@ class GaloisFieldBinaryExtension : public GaloisFieldBase<ElementType> {
     simd::Gf28LutFmaArray(dst, a, lo, hi);
   }
 
-  void BuildNibbleTablesU16(uint16_t scalar, uint16_t t0[16], uint16_t t1[16],
-                            uint16_t t2[16], uint16_t t3[16]) const noexcept {
-    t0[0] = t1[0] = t2[0] = t3[0] = 0;
-    for (uint16_t k = 1; k < 16; ++k) {
-      const uint16_t v0 = k;
-      const uint16_t v1 = static_cast<uint16_t>(k << 4);
-      const uint16_t v2 = static_cast<uint16_t>(k << 8);
-      const uint16_t v3 = static_cast<uint16_t>(k << 12);
-      t0[k] = (static_cast<uint64_t>(v0) <= group_order_) ? MulFast(v0, scalar)
-                                                          : uint16_t{0};
-      t1[k] = (static_cast<uint64_t>(v1) <= group_order_) ? MulFast(v1, scalar)
-                                                          : uint16_t{0};
-      t2[k] = (static_cast<uint64_t>(v2) <= group_order_) ? MulFast(v2, scalar)
-                                                          : uint16_t{0};
-      t3[k] = (static_cast<uint64_t>(v3) <= group_order_) ? MulFast(v3, scalar)
-                                                          : uint16_t{0};
+  // Split-nibble tables for 16-bit storage in the byte layout consumed by the
+  // xg::simd GF(2^16) kernels (see xg::simd::Gf216NibbleLuts). Bits at or
+  // above m contribute 0 (they never occur in valid elements).
+  void BuildNibbleTablesU16(uint16_t scalar,
+                            simd::Gf216NibbleLuts &luts) const noexcept {
+    const auto basis = MulByPowersOfX(scalar);
+    for (size_t k = 0; k < 4; ++k) {
+      uint16_t table[16];
+      FillNibbleTable(basis, 4 * k, table);
+      for (size_t i = 0; i < 16; ++i) {
+        luts[k][i] = static_cast<uint8_t>(table[i] & 0xFFu);
+        luts[4 + k][i] = static_cast<uint8_t>(table[i] >> 8);
+      }
     }
   }
 
   void ScalarMulNibbleU16(std::span<uint16_t> dst, std::span<const uint16_t> a,
                           uint16_t scalar) const noexcept {
-    uint16_t t0[16], t1[16], t2[16], t3[16];
-    BuildNibbleTablesU16(scalar, t0, t1, t2, t3);
-    const size_t n = dst.size();
-    uint16_t *out = dst.data();
-    const uint16_t *pa = a.data();
-    for (size_t i = 0; i < n; ++i) {
-      const uint16_t v = pa[i];
-      out[i] = static_cast<uint16_t>(t0[v & 0xFU] ^ t1[(v >> 4) & 0xFU] ^
-                                     t2[(v >> 8) & 0xFU] ^ t3[v >> 12]);
-    }
+    simd::Gf216NibbleLuts luts{};
+    BuildNibbleTablesU16(scalar, luts);
+    simd::Gf216LutMulArray(dst, a, luts);
   }
 
   void FmaNibbleU16(std::span<uint16_t> dst, std::span<const uint16_t> a,
                     uint16_t scalar) const noexcept {
-    uint16_t t0[16], t1[16], t2[16], t3[16];
-    BuildNibbleTablesU16(scalar, t0, t1, t2, t3);
-    const size_t n = dst.size();
-    uint16_t *out = dst.data();
-    const uint16_t *pa = a.data();
-    for (size_t i = 0; i < n; ++i) {
-      const uint16_t v = pa[i];
-      out[i] =
-          static_cast<uint16_t>(out[i] ^ t0[v & 0xFU] ^ t1[(v >> 4) & 0xFU] ^
-                                t2[(v >> 8) & 0xFU] ^ t3[v >> 12]);
-    }
+    simd::Gf216NibbleLuts luts{};
+    BuildNibbleTablesU16(scalar, luts);
+    simd::Gf216LutFmaArray(dst, a, luts);
   }
 };
 
@@ -1907,7 +1924,7 @@ class GFBELogTables : public GaloisFieldBinaryExtension<ElementType> {
   void ScalarMulArray(std::span<ElementType> dst,
                       std::span<const ElementType> a,
                       const ElementType &scalar) const override {
-    if constexpr (std::is_same_v<ElementType, uint8_t>) {
+    if (GFBELogTables<ElementType>::UseBaseSimdPath(dst.size())) {
       GaloisFieldBinaryExtension<ElementType>::ScalarMulArray(dst, a, scalar);
       return;
     }
@@ -1938,7 +1955,7 @@ class GFBELogTables : public GaloisFieldBinaryExtension<ElementType> {
 
   void FmaArray(std::span<ElementType> dst, std::span<const ElementType> a,
                 const ElementType &scalar) const override {
-    if constexpr (std::is_same_v<ElementType, uint8_t>) {
+    if (GFBELogTables<ElementType>::UseBaseSimdPath(dst.size())) {
       GaloisFieldBinaryExtension<ElementType>::FmaArray(dst, a, scalar);
       return;
     }
@@ -1950,11 +1967,7 @@ class GFBELogTables : public GaloisFieldBinaryExtension<ElementType> {
       return;
     }
     if (scalar == 1) {
-      ElementType *out = dst.data();
-      const ElementType *pa = a.data();
-      for (size_t i = 0; i < n; ++i) {
-        out[i] = static_cast<ElementType>(out[i] ^ pa[i]);
-      }
+      this->XorBytes(dst.data(), dst.data(), a.data(), n);
       return;
     }
     ElementType *out = dst.data();
@@ -1971,6 +1984,22 @@ class GFBELogTables : public GaloisFieldBinaryExtension<ElementType> {
   }
 
  protected:
+  // ScalarMulArray / FmaArray defer to the base class's SIMD split-table
+  // kernels for 8-bit storage, and for 16-bit storage once the table setup is
+  // amortized.
+  static constexpr bool UseBaseSimdPath(size_t n) noexcept {
+    if constexpr (std::is_same_v<ElementType, uint8_t>) {
+      return true;
+    } else if constexpr (std::is_same_v<ElementType, uint16_t>) {
+      // Log/exp lookups cost ~1.3 ns per element; the split tables cost
+      // ~100 ns to build, so the crossover is around n = 100.
+      constexpr size_t kLogU16SimdMinLength = 128;
+      return n >= kLogU16SimdMinLength;
+    } else {
+      return false;
+    }
+  }
+
   struct NoInitTag {};
 
   // Protected constructor allowing derived classes (GFBELogTablesOpt) to
@@ -2079,7 +2108,7 @@ class GFBELogTablesOpt final : public GFBELogTables<ElementType> {
   void ScalarMulArray(std::span<ElementType> dst,
                       std::span<const ElementType> a,
                       const ElementType &scalar) const override {
-    if constexpr (std::is_same_v<ElementType, uint8_t>) {
+    if (GFBELogTables<ElementType>::UseBaseSimdPath(dst.size())) {
       GaloisFieldBinaryExtension<ElementType>::ScalarMulArray(dst, a, scalar);
       return;
     }
@@ -2109,7 +2138,7 @@ class GFBELogTablesOpt final : public GFBELogTables<ElementType> {
 
   void FmaArray(std::span<ElementType> dst, std::span<const ElementType> a,
                 const ElementType &scalar) const override {
-    if constexpr (std::is_same_v<ElementType, uint8_t>) {
+    if (GFBELogTables<ElementType>::UseBaseSimdPath(dst.size())) {
       GaloisFieldBinaryExtension<ElementType>::FmaArray(dst, a, scalar);
       return;
     }
@@ -2121,11 +2150,7 @@ class GFBELogTablesOpt final : public GFBELogTables<ElementType> {
       return;
     }
     if (scalar == 1) {
-      ElementType *out = dst.data();
-      const ElementType *pa = a.data();
-      for (size_t i = 0; i < n; ++i) {
-        out[i] = static_cast<ElementType>(out[i] ^ pa[i]);
-      }
+      this->XorBytes(dst.data(), dst.data(), a.data(), n);
       return;
     }
     ElementType *out = dst.data();
