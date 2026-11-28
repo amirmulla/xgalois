@@ -235,6 +235,78 @@ __attribute__((target("avx2"))) inline void Gf28FmaArray(
   }
 }
 
+// Split-nibble table kernels driven by caller-provided 16-entry tables:
+//   Gf28LutMulArray: dst[i]  = lo[src[i] & 0xF] ^ hi[src[i] >> 4]
+//   Gf28LutFmaArray: dst[i] ^= lo[src[i] & 0xF] ^ hi[src[i] >> 4]
+// Valid for any GF(2)-linear byte map, e.g. multiplication by a constant in
+// GF(2^m) for m <= 8 under an arbitrary irreducible polynomial.
+__attribute__((target("avx2"))) inline void Gf28LutMulArray(
+    std::span<uint8_t> dst, std::span<const uint8_t> src,
+    const std::array<uint8_t, 16>& lo, const std::array<uint8_t, 16>& hi) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf28LutMulArray: span sizes must match");
+  }
+  const __m256i v_lo_lut = _mm256_broadcastsi128_si256(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(lo.data())));
+  const __m256i v_hi_lut = _mm256_broadcastsi128_si256(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(hi.data())));
+  const __m256i v_mask = _mm256_set1_epi8(0x0F);
+
+  const std::size_t n = dst.size();
+  uint8_t* dst_ptr = dst.data();
+  const uint8_t* src_ptr = src.data();
+  std::size_t i = 0;
+  for (; i + 32 <= n; i += 32) {
+    const __m256i v =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_ptr + i));
+    const __m256i lo_nib = _mm256_and_si256(v, v_mask);
+    const __m256i hi_nib = _mm256_and_si256(_mm256_srli_epi16(v, 4), v_mask);
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(dst_ptr + i),
+        _mm256_xor_si256(_mm256_shuffle_epi8(v_lo_lut, lo_nib),
+                         _mm256_shuffle_epi8(v_hi_lut, hi_nib)));
+  }
+  for (; i < n; ++i) {
+    const uint8_t v = src_ptr[i];
+    dst_ptr[i] = static_cast<uint8_t>(lo[v & 0x0Fu] ^ hi[v >> 4]);
+  }
+}
+
+__attribute__((target("avx2"))) inline void Gf28LutFmaArray(
+    std::span<uint8_t> dst, std::span<const uint8_t> src,
+    const std::array<uint8_t, 16>& lo, const std::array<uint8_t, 16>& hi) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf28LutFmaArray: span sizes must match");
+  }
+  const __m256i v_lo_lut = _mm256_broadcastsi128_si256(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(lo.data())));
+  const __m256i v_hi_lut = _mm256_broadcastsi128_si256(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(hi.data())));
+  const __m256i v_mask = _mm256_set1_epi8(0x0F);
+
+  const std::size_t n = dst.size();
+  uint8_t* dst_ptr = dst.data();
+  const uint8_t* src_ptr = src.data();
+  std::size_t i = 0;
+  for (; i + 32 <= n; i += 32) {
+    const __m256i v =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_ptr + i));
+    const __m256i vd =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst_ptr + i));
+    const __m256i lo_nib = _mm256_and_si256(v, v_mask);
+    const __m256i hi_nib = _mm256_and_si256(_mm256_srli_epi16(v, 4), v_mask);
+    const __m256i prod =
+        _mm256_xor_si256(_mm256_shuffle_epi8(v_lo_lut, lo_nib),
+                         _mm256_shuffle_epi8(v_hi_lut, hi_nib));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_ptr + i),
+                        _mm256_xor_si256(vd, prod));
+  }
+  for (; i < n; ++i) {
+    const uint8_t v = src_ptr[i];
+    dst_ptr[i] = static_cast<uint8_t>(dst_ptr[i] ^ lo[v & 0x0Fu] ^ hi[v >> 4]);
+  }
+}
+
 __attribute__((target("avx2,pclmul"))) inline void Gf128MulArray(
     std::span<std::pair<uint64_t, uint64_t>> dst,
     std::span<const std::pair<uint64_t, uint64_t>> a,

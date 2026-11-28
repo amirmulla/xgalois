@@ -25,6 +25,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `MODULE.bazel` declared `version = "0.1.0"`; aligned with the 1.0.0 release.
 
+### Performance
+- Binary-extension fields (`GF2X`, `GF2XLOG`) now route their bulk
+  operations through the runtime-dispatched `xg::simd` kernels, so default
+  builds (no `-m` flags) get vector code:
+  - `ScalarMulArray` / `FmaArray` for `uint8_t` storage (any `m <= 8`, any
+    reduction polynomial) use split-nibble table shuffles on AVX2 and NEON,
+    and the GFNI affine instruction for `m == 8` on AVX-512 GFNI hosts.
+    This replaces the compile-time `__SSSE3__` path.
+  - `AddArray` / `SubArray` and `FmaArray` with multiplier 1 XOR raw bytes
+    with SIMD for every storage width.
+  - `MulArray` uses `GF2P8MULB` for the AES field (`0x11B`) on AVX-512 GFNI
+    hosts.
+  - Zech-log fields (`GF2XZECH`) are unchanged.
+- New kernels `xg::simd::Gf28LutMulArray` / `Gf28LutFmaArray` (scalar, AVX2,
+  NEON) take caller-built nibble tables.
+
 ## [1.0.0] - 2026-11-22
 
 ### Added

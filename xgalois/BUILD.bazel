@@ -156,6 +156,7 @@ cc_library(
         ":field_core",
         ":gf_array",
         ":poly",
+        ":simd",
         ":utils_bigint",
         ":utils_field",
         ":utils_math",

@@ -27,13 +27,10 @@
 #include <wmmintrin.h>
 #endif
 
-#if defined(__SSSE3__)
-#include <tmmintrin.h>
-#endif
-
 #include "xgalois/databases/interface.hpp"
 #include "xgalois/field/gf_base.hpp"
 #include "xgalois/field/gf_concepts.hpp"
+#include "xgalois/simd/kernels_scalar.hpp"
 #include "xgalois/utils/field.hpp"
 #include "xgalois/utils/math.hpp"
 
@@ -1039,12 +1036,7 @@ class GaloisFieldBinaryExtension : public GaloisFieldBase<ElementType> {
     if (a.size() != n || b.size() != n) {
       throw std::invalid_argument("AddArray: span sizes must match");
     }
-    ElementType *out = dst.data();
-    const ElementType *pa = a.data();
-    const ElementType *pb = b.data();
-    for (size_t i = 0; i < n; ++i) {
-      out[i] = static_cast<ElementType>(pa[i] ^ pb[i]);
-    }
+    XorBytes(dst.data(), a.data(), b.data(), n);
   }
 
   void SubArray(std::span<ElementType> dst, std::span<const ElementType> a,
@@ -1057,6 +1049,11 @@ class GaloisFieldBinaryExtension : public GaloisFieldBase<ElementType> {
     const size_t n = dst.size();
     if (a.size() != n || b.size() != n) {
       throw std::invalid_argument("MulArray: span sizes must match");
+    }
+    if constexpr (std::is_same_v<ElementType, uint8_t>) {
+      if (TryGfniMulArrayU8(dst, a, b)) {
+        return;
+      }
     }
     ElementType *out = dst.data();
     const ElementType *pa = a.data();
@@ -1115,11 +1112,7 @@ class GaloisFieldBinaryExtension : public GaloisFieldBase<ElementType> {
       return;
     }
     if (scalar == 1) {
-      ElementType *out = dst.data();
-      const ElementType *pa = a.data();
-      for (size_t i = 0; i < n; ++i) {
-        out[i] = static_cast<ElementType>(out[i] ^ pa[i]);
-      }
+      XorBytes(dst.data(), dst.data(), a.data(), n);
       return;
     }
 
@@ -1160,6 +1153,41 @@ class GaloisFieldBinaryExtension : public GaloisFieldBase<ElementType> {
   }
 
  protected:
+  // out[i] = a[i] ^ b[i] for n elements in polynomial-basis representation.
+  // Addition is a bitwise XOR for every storage width, so the work is done on
+  // raw bytes through the runtime-dispatched SIMD kernel. `out` may alias `a`
+  // or `b`.
+  static void XorBytes(ElementType *out, const ElementType *a,
+                       const ElementType *b, size_t n) {
+    constexpr size_t kSimdMinBytes = 32;
+    const size_t bytes = n * sizeof(ElementType);
+    if (bytes < kSimdMinBytes) {
+      for (size_t i = 0; i < n; ++i) {
+        out[i] = static_cast<ElementType>(a[i] ^ b[i]);
+      }
+      return;
+    }
+    simd::Gf28AddArray(
+        std::span<uint8_t>(reinterpret_cast<uint8_t *>(out), bytes),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(a), bytes),
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(b), bytes));
+  }
+
+  // Element-wise product via GF2P8MULB. The instruction hard-codes the AES
+  // polynomial x^8 + x^4 + x^3 + x + 1, so it is used only for that field and
+  // only when the AVX-512 GFNI backend is active (the other backends'
+  // Gf28MulArray is bit-serial and slower than MulFast / log tables).
+  bool TryGfniMulArrayU8(std::span<uint8_t> dst, std::span<const uint8_t> a,
+                         std::span<const uint8_t> b) const {
+    constexpr uint64_t kAesPoly = 0x11B;
+    if (m_ != 8 || irreducible_poly_ != kAesPoly ||
+        simd::GetActiveIsaLevel() != simd::IsaLevel::kAvx512Gfni) {
+      return false;
+    }
+    simd::Gf28MulArray(dst, a, b, static_cast<uint16_t>(kAesPoly));
+    return true;
+  }
+
   uint8_t m_;
   uint64_t modulus_low_;
   uint64_t irreducible_poly_;
@@ -1602,8 +1630,9 @@ class GaloisFieldBinaryExtension : public GaloisFieldBase<ElementType> {
   }
 
   // 4-bit split nibble lookup table multiplication for GF(2^m) in uint8_t.
-  // Uses SSSE3 PSHUFB (16 bytes per iteration) when __SSSE3__ is enabled, and
-  // an auto-vectorizable portable 16-entry nibble split otherwise.
+  // Bulk work is routed through the runtime-dispatched xg::simd kernels
+  // (AVX-512 GFNI affine for m == 8, AVX2 / NEON byte shuffles otherwise, and
+  // a portable scalar loop as fallback), so no -m flags are required.
   void BuildNibbleTablesU8(uint8_t scalar, uint8_t lo[16],
                            uint8_t hi[16]) const noexcept {
     lo[0] = 0;
@@ -1618,67 +1647,54 @@ class GaloisFieldBinaryExtension : public GaloisFieldBase<ElementType> {
     }
   }
 
+  // Below this length, building the 32-entry nibble tables costs more than
+  // multiplying element-wise.
+  static constexpr size_t kNibbleMinLength = 16;
+
+  // True when the AVX-512 GFNI affine kernel can be used: it handles any
+  // degree-8 reduction polynomial and beats the nibble shuffle.
+  bool UseGfniAffineU8() const noexcept {
+    return m_ == 8 && simd::GetActiveIsaLevel() == simd::IsaLevel::kAvx512Gfni;
+  }
+
   void ScalarMulNibbleU8(std::span<uint8_t> dst, std::span<const uint8_t> a,
                          uint8_t scalar) const noexcept {
-    alignas(16) uint8_t lo[16];
-    alignas(16) uint8_t hi[16];
-    BuildNibbleTablesU8(scalar, lo, hi);
-
     const size_t n = dst.size();
-    uint8_t *out = dst.data();
-    const uint8_t *pa = a.data();
-    size_t i = 0;
-#if defined(__SSSE3__)
-    const __m128i vlo = _mm_load_si128(reinterpret_cast<const __m128i *>(lo));
-    const __m128i vhi = _mm_load_si128(reinterpret_cast<const __m128i *>(hi));
-    const __m128i mask = _mm_set1_epi8(0x0F);
-    for (; i + 16 <= n; i += 16) {
-      const __m128i va =
-          _mm_loadu_si128(reinterpret_cast<const __m128i *>(pa + i));
-      const __m128i a_lo = _mm_and_si128(va, mask);
-      const __m128i a_hi = _mm_and_si128(_mm_srli_epi16(va, 4), mask);
-      const __m128i prod = _mm_xor_si128(_mm_shuffle_epi8(vlo, a_lo),
-                                         _mm_shuffle_epi8(vhi, a_hi));
-      _mm_storeu_si128(reinterpret_cast<__m128i *>(out + i), prod);
+    if (n < kNibbleMinLength) {
+      for (size_t i = 0; i < n; ++i) {
+        dst[i] = MulFast(a[i], scalar);
+      }
+      return;
     }
-#endif
-    for (; i < n; ++i) {
-      const uint8_t v = pa[i];
-      out[i] = static_cast<uint8_t>(lo[v & 0x0FU] ^ hi[v >> 4]);
+    if (UseGfniAffineU8()) {
+      simd::Gf28ScalarMulArray(dst, a, scalar,
+                               static_cast<uint16_t>(irreducible_poly_));
+      return;
     }
+    std::array<uint8_t, 16> lo{};
+    std::array<uint8_t, 16> hi{};
+    BuildNibbleTablesU8(scalar, lo.data(), hi.data());
+    simd::Gf28LutMulArray(dst, a, lo, hi);
   }
 
   void FmaNibbleU8(std::span<uint8_t> dst, std::span<const uint8_t> a,
                    uint8_t scalar) const noexcept {
-    alignas(16) uint8_t lo[16];
-    alignas(16) uint8_t hi[16];
-    BuildNibbleTablesU8(scalar, lo, hi);
-
     const size_t n = dst.size();
-    uint8_t *out = dst.data();
-    const uint8_t *pa = a.data();
-    size_t i = 0;
-#if defined(__SSSE3__)
-    const __m128i vlo = _mm_load_si128(reinterpret_cast<const __m128i *>(lo));
-    const __m128i vhi = _mm_load_si128(reinterpret_cast<const __m128i *>(hi));
-    const __m128i mask = _mm_set1_epi8(0x0F);
-    for (; i + 16 <= n; i += 16) {
-      const __m128i va =
-          _mm_loadu_si128(reinterpret_cast<const __m128i *>(pa + i));
-      const __m128i vd =
-          _mm_loadu_si128(reinterpret_cast<const __m128i *>(out + i));
-      const __m128i a_lo = _mm_and_si128(va, mask);
-      const __m128i a_hi = _mm_and_si128(_mm_srli_epi16(va, 4), mask);
-      const __m128i prod = _mm_xor_si128(_mm_shuffle_epi8(vlo, a_lo),
-                                         _mm_shuffle_epi8(vhi, a_hi));
-      _mm_storeu_si128(reinterpret_cast<__m128i *>(out + i),
-                       _mm_xor_si128(vd, prod));
+    if (n < kNibbleMinLength) {
+      for (size_t i = 0; i < n; ++i) {
+        dst[i] = static_cast<uint8_t>(dst[i] ^ MulFast(a[i], scalar));
+      }
+      return;
     }
-#endif
-    for (; i < n; ++i) {
-      const uint8_t v = pa[i];
-      out[i] = static_cast<uint8_t>(out[i] ^ lo[v & 0x0FU] ^ hi[v >> 4]);
+    if (UseGfniAffineU8()) {
+      simd::Gf28FmaArray(dst, a, scalar,
+                         static_cast<uint16_t>(irreducible_poly_));
+      return;
     }
+    std::array<uint8_t, 16> lo{};
+    std::array<uint8_t, 16> hi{};
+    BuildNibbleTablesU8(scalar, lo.data(), hi.data());
+    simd::Gf28LutFmaArray(dst, a, lo, hi);
   }
 
   void BuildNibbleTablesU16(uint16_t scalar, uint16_t t0[16], uint16_t t1[16],
@@ -1869,6 +1885,11 @@ class GFBELogTables : public GaloisFieldBinaryExtension<ElementType> {
     if (a.size() != n || b.size() != n) {
       throw std::invalid_argument("MulArray: span sizes must match");
     }
+    if constexpr (std::is_same_v<ElementType, uint8_t>) {
+      if (this->TryGfniMulArrayU8(dst, a, b)) {
+        return;
+      }
+    }
     ElementType *out = dst.data();
     const ElementType *pa = a.data();
     const ElementType *pb = b.data();
@@ -2038,6 +2059,11 @@ class GFBELogTablesOpt final : public GFBELogTables<ElementType> {
     const size_t n = dst.size();
     if (a.size() != n || b.size() != n) {
       throw std::invalid_argument("MulArray: span sizes must match");
+    }
+    if constexpr (std::is_same_v<ElementType, uint8_t>) {
+      if (this->TryGfniMulArrayU8(dst, a, b)) {
+        return;
+      }
     }
     ElementType *out = dst.data();
     const ElementType *pa = a.data();

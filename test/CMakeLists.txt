@@ -109,6 +109,7 @@ xgalois_add_test(gabidulin_subspace_test coding/gabidulin_subspace_test.cpp)
 xgalois_add_test(ec_pairing_test ec/ec_pairing_test.cpp)
 xgalois_add_test(advanced_linalg_test linalg/advanced_linalg_test.cpp)
 xgalois_add_test(simd_kernels_test simd/simd_kernels_test.cpp)
+xgalois_add_test(simd_field_integration_test simd/simd_field_integration_test.cpp)
 
 # v0.5 Wave B tests (Convolutional/Turbo, Product/Concatenated/Modifiers/MacWilliams, Hermitian/Fountain)
 xgalois_add_test(conv_turbo_test coding/conv_turbo_test.cpp)

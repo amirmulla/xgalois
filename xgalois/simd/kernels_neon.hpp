@@ -229,6 +229,64 @@ inline void Gf28FmaArray(std::span<uint8_t> dst, std::span<const uint8_t> src,
   }
 }
 
+// Split-nibble table kernels driven by caller-provided 16-entry tables (see
+// avx2::Gf28LutMulArray for semantics).
+inline void Gf28LutMulArray(std::span<uint8_t> dst,
+                            std::span<const uint8_t> src,
+                            const std::array<uint8_t, 16>& lo,
+                            const std::array<uint8_t, 16>& hi) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf28LutMulArray: span sizes must match");
+  }
+  const uint8x16_t v_lo_lut = vld1q_u8(lo.data());
+  const uint8x16_t v_hi_lut = vld1q_u8(hi.data());
+  const uint8x16_t v_mask = vdupq_n_u8(0x0F);
+  const std::size_t n = dst.size();
+  uint8_t* dst_ptr = dst.data();
+  const uint8_t* src_ptr = src.data();
+  std::size_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const uint8x16_t v = vld1q_u8(src_ptr + i);
+    const uint8x16_t lo_nib = vandq_u8(v, v_mask);
+    const uint8x16_t hi_nib = vshrq_n_u8(v, 4);
+    vst1q_u8(dst_ptr + i, veorq_u8(vqtbl1q_u8(v_lo_lut, lo_nib),
+                                   vqtbl1q_u8(v_hi_lut, hi_nib)));
+  }
+  for (; i < n; ++i) {
+    const uint8_t v = src_ptr[i];
+    dst_ptr[i] = static_cast<uint8_t>(lo[v & 0x0Fu] ^ hi[v >> 4]);
+  }
+}
+
+inline void Gf28LutFmaArray(std::span<uint8_t> dst,
+                            std::span<const uint8_t> src,
+                            const std::array<uint8_t, 16>& lo,
+                            const std::array<uint8_t, 16>& hi) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf28LutFmaArray: span sizes must match");
+  }
+  const uint8x16_t v_lo_lut = vld1q_u8(lo.data());
+  const uint8x16_t v_hi_lut = vld1q_u8(hi.data());
+  const uint8x16_t v_mask = vdupq_n_u8(0x0F);
+  const std::size_t n = dst.size();
+  uint8_t* dst_ptr = dst.data();
+  const uint8_t* src_ptr = src.data();
+  std::size_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const uint8x16_t v = vld1q_u8(src_ptr + i);
+    const uint8x16_t vd = vld1q_u8(dst_ptr + i);
+    const uint8x16_t lo_nib = vandq_u8(v, v_mask);
+    const uint8x16_t hi_nib = vshrq_n_u8(v, 4);
+    const uint8x16_t prod =
+        veorq_u8(vqtbl1q_u8(v_lo_lut, lo_nib), vqtbl1q_u8(v_hi_lut, hi_nib));
+    vst1q_u8(dst_ptr + i, veorq_u8(vd, prod));
+  }
+  for (; i < n; ++i) {
+    const uint8_t v = src_ptr[i];
+    dst_ptr[i] = static_cast<uint8_t>(dst_ptr[i] ^ lo[v & 0x0Fu] ^ hi[v >> 4]);
+  }
+}
+
 #if XGALOIS_SIMD_HAS_NEON_PMULL
 #if !defined(__ARM_FEATURE_CRYPTO) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("+crypto")))

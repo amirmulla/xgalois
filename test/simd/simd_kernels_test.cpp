@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -243,6 +244,80 @@ TEST(SimdKernelsTest, Gf28ScalarMulAndFmaExhaustiveOn0x11DAnd0x11B) {
     EXPECT_THROW(Gf28ScalarMulArray(v2, v1, 0x57, 0x11D),
                  std::invalid_argument);
     EXPECT_THROW(Gf28FmaArray(v2, v1, 0x57, 0x11D), std::invalid_argument);
+  }
+}
+
+TEST(SimdKernelsTest, Gf28LutMulAndFmaMatchReferenceAcrossSupportedIsas) {
+  // Tables for multiplier c: lo[i] = c * i, hi[i] = c * (i << 4).
+  const auto build_tables = [](uint8_t c, uint16_t poly) {
+    std::pair<std::array<uint8_t, 16>, std::array<uint8_t, 16>> t{};
+    for (unsigned i = 0; i < 16; ++i) {
+      t.first[i] = Gf28MulScalar(static_cast<uint8_t>(i), c, poly);
+      t.second[i] = Gf28MulScalar(static_cast<uint8_t>(i << 4), c, poly);
+    }
+    return t;
+  };
+
+  for (IsaLevel level : SupportedIsaLevels()) {
+    SCOPED_TRACE(std::string(IsaLevelName(level)));
+    ScopedIsaOverride guard(level);
+
+    for (uint16_t poly : {uint16_t{0x11D}, uint16_t{0x11B}}) {
+      std::mt19937_64 rng(0x5EEDF00DULL ^ poly);
+      for (unsigned s = 0; s < 256; ++s) {
+        const uint8_t c = static_cast<uint8_t>(s);
+        const auto [lo, hi] = build_tables(c, poly);
+
+        for (std::size_t n : kTestSizes) {
+          // Offset by one byte so the vector loads/stores are unaligned.
+          std::vector<uint8_t> src_buf(n + 2);
+          std::vector<uint8_t> acc_buf(n + 2);
+          for (std::size_t i = 0; i < n + 2; ++i) {
+            src_buf[i] = static_cast<uint8_t>(rng() & 0xFFu);
+            acc_buf[i] = static_cast<uint8_t>(rng() & 0xFFu);
+          }
+          const std::span<const uint8_t> src(src_buf.data() + 1, n);
+
+          std::vector<uint8_t> expected_mul(n);
+          std::vector<uint8_t> expected_fma(acc_buf.begin() + 1,
+                                            acc_buf.begin() + 1 + n);
+          for (std::size_t i = 0; i < n; ++i) {
+            expected_mul[i] = Gf28MulScalar(src[i], c, poly);
+            expected_fma[i] =
+                static_cast<uint8_t>(expected_fma[i] ^ expected_mul[i]);
+          }
+
+          std::vector<uint8_t> mul_buf(n + 2, 0xEE);
+          const std::span<uint8_t> mul(mul_buf.data() + 1, n);
+          xg::simd::Gf28LutMulArray(mul, src, lo, hi);
+          ASSERT_EQ(std::vector<uint8_t>(mul.begin(), mul.end()), expected_mul)
+              << "poly=0x" << std::hex << poly << " c=" << s << " n=" << n;
+          EXPECT_EQ(mul_buf[0], 0xEE);
+          EXPECT_EQ(mul_buf[n + 1], 0xEE);
+
+          std::vector<uint8_t> fma_buf = acc_buf;
+          const std::span<uint8_t> fma(fma_buf.data() + 1, n);
+          xg::simd::Gf28LutFmaArray(fma, src, lo, hi);
+          ASSERT_EQ(std::vector<uint8_t>(fma.begin(), fma.end()), expected_fma)
+              << "poly=0x" << std::hex << poly << " c=" << s << " n=" << n;
+          EXPECT_EQ(fma_buf[0], acc_buf[0]);
+          EXPECT_EQ(fma_buf[n + 1], acc_buf[n + 1]);
+
+          // In place.
+          std::vector<uint8_t> in_place(src.begin(), src.end());
+          xg::simd::Gf28LutMulArray(in_place, in_place, lo, hi);
+          ASSERT_EQ(in_place, expected_mul);
+        }
+      }
+    }
+
+    const std::array<uint8_t, 16> zeros{};
+    std::vector<uint8_t> v1(16, 1);
+    std::vector<uint8_t> v2(15, 1);
+    EXPECT_THROW(xg::simd::Gf28LutMulArray(v2, v1, zeros, zeros),
+                 std::invalid_argument);
+    EXPECT_THROW(xg::simd::Gf28LutFmaArray(v2, v1, zeros, zeros),
+                 std::invalid_argument);
   }
 }
 
