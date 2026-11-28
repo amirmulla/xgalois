@@ -40,6 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Zech-log fields (`GF2XZECH`) are unchanged.
 - New kernels `xg::simd::Gf28LutMulArray` / `Gf28LutFmaArray` (scalar, AVX2,
   NEON) take caller-built nibble tables.
+- 16-bit storage (`GF2X<uint16_t>`, `GF2XLOG<uint16_t>`, any `m <= 16`):
+  `ScalarMulArray` / `FmaArray` use new GF(2^16) split-nibble kernels
+  `xg::simd::Gf216LutMulArray` / `Gf216LutFmaArray` (AVX2 / NEON byte
+  shuffles over 8 byte tables). This is about 7× faster at 4K–64K
+  elements, and `GF2XLOG` now takes the same path for n ≥ 128.
+- Nibble tables are now built from the products `c·x^j` by shift and XOR,
+  instead of 30 (8-bit) or 60 (16-bit) full multiplications. This makes
+  short rows much cheaper; for example, GF(2^8) `Linalg_GF256_Dot/128` is
+  about 9× faster than with SIMD kernels alone.
 
 ## [1.0.0] - 2026-11-22
 

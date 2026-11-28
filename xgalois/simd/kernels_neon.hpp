@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "xgalois/simd/lut_types.hpp"
+
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #define XGALOIS_SIMD_HAS_NEON 1
@@ -285,6 +287,69 @@ inline void Gf28LutFmaArray(std::span<uint8_t> dst,
     const uint8_t v = src_ptr[i];
     dst_ptr[i] = static_cast<uint8_t>(dst_ptr[i] ^ lo[v & 0x0Fu] ^ hi[v >> 4]);
   }
+}
+
+namespace detail {
+
+// See avx2::detail::Gf216LutApply. Each nibble sits in the low byte of a
+// 16-bit lane with a zero high byte, which TBL maps to table entry 0 == 0.
+template <bool kAccumulate>
+inline void Gf216LutApply(uint16_t* dst, const uint16_t* src, std::size_t n,
+                          const Gf216NibbleLuts& luts) {
+  uint8x16_t t_lo[4];
+  uint8x16_t t_hi[4];
+  for (std::size_t k = 0; k < 4; ++k) {
+    t_lo[k] = vld1q_u8(luts[k].data());
+    t_hi[k] = vld1q_u8(luts[4 + k].data());
+  }
+  const uint16x8_t mask = vdupq_n_u16(0x000F);
+
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const uint16x8_t v = vld1q_u16(src + i);
+    const uint8x16_t n0 = vreinterpretq_u8_u16(vandq_u16(v, mask));
+    const uint8x16_t n1 =
+        vreinterpretq_u8_u16(vandq_u16(vshrq_n_u16(v, 4), mask));
+    const uint8x16_t n2 =
+        vreinterpretq_u8_u16(vandq_u16(vshrq_n_u16(v, 8), mask));
+    const uint8x16_t n3 = vreinterpretq_u8_u16(vshrq_n_u16(v, 12));
+    const uint8x16_t lo =
+        veorq_u8(veorq_u8(vqtbl1q_u8(t_lo[0], n0), vqtbl1q_u8(t_lo[1], n1)),
+                 veorq_u8(vqtbl1q_u8(t_lo[2], n2), vqtbl1q_u8(t_lo[3], n3)));
+    const uint8x16_t hi =
+        veorq_u8(veorq_u8(vqtbl1q_u8(t_hi[0], n0), vqtbl1q_u8(t_hi[1], n1)),
+                 veorq_u8(vqtbl1q_u8(t_hi[2], n2), vqtbl1q_u8(t_hi[3], n3)));
+    uint16x8_t prod = vorrq_u16(vreinterpretq_u16_u8(lo),
+                                vshlq_n_u16(vreinterpretq_u16_u8(hi), 8));
+    if constexpr (kAccumulate) {
+      prod = veorq_u16(prod, vld1q_u16(dst + i));
+    }
+    vst1q_u16(dst + i, prod);
+  }
+  for (; i < n; ++i) {
+    const uint16_t prod = Gf216LutLookup(src[i], luts);
+    dst[i] = kAccumulate ? static_cast<uint16_t>(dst[i] ^ prod) : prod;
+  }
+}
+
+}  // namespace detail
+
+inline void Gf216LutMulArray(std::span<uint16_t> dst,
+                             std::span<const uint16_t> src,
+                             const Gf216NibbleLuts& luts) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf216LutMulArray: span sizes must match");
+  }
+  detail::Gf216LutApply<false>(dst.data(), src.data(), dst.size(), luts);
+}
+
+inline void Gf216LutFmaArray(std::span<uint16_t> dst,
+                             std::span<const uint16_t> src,
+                             const Gf216NibbleLuts& luts) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf216LutFmaArray: span sizes must match");
+  }
+  detail::Gf216LutApply<true>(dst.data(), src.data(), dst.size(), luts);
 }
 
 #if XGALOIS_SIMD_HAS_NEON_PMULL

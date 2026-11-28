@@ -196,6 +196,22 @@ TEST(SimdFieldIntegrationTest, WiderStorageTypes) {
   CheckBulkOps<uint64_t>(f64, "GF2X<u64> m=64", false);
 }
 
+TEST(SimdFieldIntegrationTest, Uint16StorageSplitTables) {
+  // 16-bit storage takes the GF(2^16) split-nibble kernels for n >= 64 (the
+  // kSizes list straddles that threshold), including degrees m <= 8 and
+  // log-table fields, which defer to the base class there.
+  for (uint8_t m : {2, 8, 9, 13, 16}) {
+    GF2X<uint16_t> plain(m);
+    CheckBulkOps<uint16_t>(plain, "GF2X<u16> m=" + std::to_string(m),
+                           /*all_scalars=*/m <= 9);
+    GF2XLOG<uint16_t> log(m);
+    CheckBulkOps<uint16_t>(log, "GF2XLOG<u16> m=" + std::to_string(m),
+                           /*all_scalars=*/m <= 9);
+  }
+  GF2X<uint16_t> custom(16, "int", "x^16 + x^12 + x^3 + x + 1");
+  CheckBulkOps<uint16_t>(custom, "GF2X<u16> 0x1100B", false);
+}
+
 TEST(SimdFieldIntegrationTest, ZechLogFieldUnaffected) {
   // Zech-log fields store elements as logarithms, so addition is not a XOR;
   // they must keep their own bulk implementations.
