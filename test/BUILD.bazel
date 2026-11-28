@@ -564,6 +564,18 @@ cc_test(
 )
 
 cc_test(
+    name = "simd_field_integration_test",
+    size = "medium",
+    timeout = "moderate",
+    srcs = ["simd/simd_field_integration_test.cpp"],
+    deps = [
+        "//xgalois",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "conv_turbo_test",
     size = "medium",
     timeout = "moderate",
@@ -647,6 +659,7 @@ test_suite(
         ":rings_test",
         ":sage_golden_test",
         ":simd_dispatch_test",
+        ":simd_field_integration_test",
         ":simd_kernels_test",
         ":syndrome_linear_test",
     ],

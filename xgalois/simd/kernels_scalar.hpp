@@ -358,6 +358,34 @@ inline void GfPrimeMulShoupArray(std::span<uint64_t> dst,
   }
 }
 
+inline void Gf28LutMulArray(std::span<uint8_t> dst,
+                            std::span<const uint8_t> src,
+                            const std::array<uint8_t, 16>& lo,
+                            const std::array<uint8_t, 16>& hi) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf28LutMulArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  for (std::size_t i = 0; i < n; ++i) {
+    const uint8_t v = src[i];
+    dst[i] = static_cast<uint8_t>(lo[v & 0x0Fu] ^ hi[v >> 4]);
+  }
+}
+
+inline void Gf28LutFmaArray(std::span<uint8_t> dst,
+                            std::span<const uint8_t> src,
+                            const std::array<uint8_t, 16>& lo,
+                            const std::array<uint8_t, 16>& hi) {
+  if (dst.size() != src.size()) {
+    throw std::invalid_argument("Gf28LutFmaArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  for (std::size_t i = 0; i < n; ++i) {
+    const uint8_t v = src[i];
+    dst[i] = static_cast<uint8_t>(dst[i] ^ lo[v & 0x0Fu] ^ hi[v >> 4]);
+  }
+}
+
 }  // namespace scalar
 
 // Top-level runtime-dispatched entrypoints in xg::simd.
@@ -488,6 +516,55 @@ inline void Gf28MulArray(std::span<uint8_t> dst, std::span<const uint8_t> a,
     case IsaLevel::kScalar:
     default:
       scalar::Gf28MulArray(dst, a, b, irred_poly);
+      return;
+  }
+}
+
+// Split-nibble table kernels. `lo[i]` / `hi[i]` hold c*i and c*(i << 4) for a
+// fixed multiplier c, so they work for any binary field GF(2^m) with m <= 8
+// and any reduction polynomial (tables are built by the caller).
+inline void Gf28LutMulArray(std::span<uint8_t> dst,
+                            std::span<const uint8_t> src,
+                            const std::array<uint8_t, 16>& lo,
+                            const std::array<uint8_t, 16>& hi) {
+  switch (GetActiveIsaLevel()) {
+#if XGALOIS_SIMD_HAS_AVX2
+    case IsaLevel::kAvx512Gfni:
+    case IsaLevel::kAvx2:
+      avx2::Gf28LutMulArray(dst, src, lo, hi);
+      return;
+#endif
+#if XGALOIS_SIMD_HAS_NEON
+    case IsaLevel::kNeonPmull:
+    case IsaLevel::kNeon:
+      neon::Gf28LutMulArray(dst, src, lo, hi);
+      return;
+#endif
+    default:
+      scalar::Gf28LutMulArray(dst, src, lo, hi);
+      return;
+  }
+}
+
+inline void Gf28LutFmaArray(std::span<uint8_t> dst,
+                            std::span<const uint8_t> src,
+                            const std::array<uint8_t, 16>& lo,
+                            const std::array<uint8_t, 16>& hi) {
+  switch (GetActiveIsaLevel()) {
+#if XGALOIS_SIMD_HAS_AVX2
+    case IsaLevel::kAvx512Gfni:
+    case IsaLevel::kAvx2:
+      avx2::Gf28LutFmaArray(dst, src, lo, hi);
+      return;
+#endif
+#if XGALOIS_SIMD_HAS_NEON
+    case IsaLevel::kNeonPmull:
+    case IsaLevel::kNeon:
+      neon::Gf28LutFmaArray(dst, src, lo, hi);
+      return;
+#endif
+    default:
+      scalar::Gf28LutFmaArray(dst, src, lo, hi);
       return;
   }
 }
