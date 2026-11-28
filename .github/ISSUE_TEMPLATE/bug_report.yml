@@ -1,0 +1,43 @@
+name: Bug report
+description: Report incorrect results, crashes, or build failures
+labels: [bug]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer
+      description: Code (C++ or Python), field parameters, and inputs.
+      render: cpp
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: XGalois version / commit
+      placeholder: v1.0.0 or abc1234
+    validations:
+      required: true
+  - type: dropdown
+    id: build
+    attributes:
+      label: Build system
+      options: [CMake, Bazel, pip (Python), Other]
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Compiler, OS, CPU
+      placeholder: GCC 13.2, Ubuntu 24.04, x86-64 (AVX2)
+  - type: textarea
+    id: sage
+    attributes:
+      label: Reference result (optional)
+      description: The expected answer, e.g. from SageMath.

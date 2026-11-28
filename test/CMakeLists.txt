@@ -72,6 +72,7 @@ xgalois_add_test(cyclic_bch_test coding/cyclic_bch_test.cpp)
 xgalois_add_test(syndrome_linear_test coding/syndrome_linear_test.cpp)
 xgalois_add_test(ldpc_polar_test coding/ldpc_polar_test.cpp)
 xgalois_add_test(guruswami_sudan_test coding/guruswami_sudan_test.cpp)
+xgalois_add_test(coding_framework_test coding/coding_framework_test.cpp)
 
 # Property, fuzz, and multi-TU ODR tests
 xgalois_add_test(algebraic_property_test property/algebraic_property_test.cpp)

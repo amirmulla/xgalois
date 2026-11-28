@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re)publish, e.g. v1.0.0'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-release:
+    name: Verify tag & publish GitHub Release
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - name: Check version consistency
+        run: |
+          VERSION="${TAG#v}"
+          echo "Release version: ${VERSION}"
+          fail=0
+          grep -Eq "^version = \"${VERSION}\"" pyproject.toml \
+            || { echo "::error::pyproject.toml version != ${VERSION}"; fail=1; }
+          grep -Eq "__version__ = \"${VERSION}\"" python/xgalois/__init__.py \
+            || { echo "::error::python/xgalois/__init__.py version != ${VERSION}"; fail=1; }
+          grep -Eq "VERSION ${VERSION}" CMakeLists.txt \
+            || { echo "::error::CMakeLists.txt project VERSION != ${VERSION}"; fail=1; }
+          grep -Eq "version = \"${VERSION}\"" MODULE.bazel \
+            || { echo "::error::MODULE.bazel version != ${VERSION}"; fail=1; }
+          exit "${fail}"
+
+      - name: Verify downstream FetchContent against the tag
+        run: |
+          mkdir -p /tmp/consumer
+          cat > /tmp/consumer/CMakeLists.txt <<EOF
+          cmake_minimum_required(VERSION 3.20)
+          project(xgalois_fetch_consumer LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          include(FetchContent)
+          FetchContent_Declare(
+            xgalois
+            GIT_REPOSITORY ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git
+            GIT_TAG        ${TAG}
+          )
+          FetchContent_MakeAvailable(xgalois)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE xgalois::xgalois)
+          EOF
+          cat > /tmp/consumer/main.cpp <<'EOF'
+          #include <cstdint>
+          #include <memory>
+          #include "xgalois/coding/coding.hpp"
+          #include "xgalois/field/gf_binary.hpp"
+          int main() {
+            using F = xg::GF2XLOG<uint8_t>;
+            auto gf = std::make_shared<F>(8);
+            auto rs = xg::coding::CreateReedSolomonCode(gf, 255, 223);
+            auto cw = rs.RandomCodeword();
+            return (rs.Contains(cw) && rs.MinimumDistance() == 33) ? 0 : 1;
+          }
+          EOF
+          cmake -S /tmp/consumer -B /tmp/consumer/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/consumer/build --parallel 2
+          /tmp/consumer/build/consumer
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          VERSION="${TAG#v}"
+          awk -v ver="${VERSION}" '
+            $0 ~ "^## \\[" ver "\\]" { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release_notes.md
+          if [ ! -s release_notes.md ]; then
+            echo "::warning::No CHANGELOG.md section for ${VERSION}; using auto-generated notes."
+          fi
+          cat release_notes.md
+
+      - name: Create source archive
+        run: |
+          git archive --format=tar.gz --prefix="xgalois-${TAG#v}/" \
+            -o "xgalois-${TAG#v}.tar.gz" "${TAG}"
+          sha256sum "xgalois-${TAG#v}.tar.gz" > "xgalois-${TAG#v}.tar.gz.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ASSETS=("xgalois-${TAG#v}.tar.gz" "xgalois-${TAG#v}.tar.gz.sha256")
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+          elif [ -s release_notes.md ]; then
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --title "XGalois ${TAG}" --notes-file release_notes.md --verify-tag
+          else
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --title "XGalois ${TAG}" --generate-notes --verify-tag
+          fi
