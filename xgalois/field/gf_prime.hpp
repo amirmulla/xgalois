@@ -23,6 +23,7 @@
 
 #include "xgalois/field/gf_base.hpp"
 #include "xgalois/field/gf_concepts.hpp"
+#include "xgalois/simd/kernels_scalar.hpp"
 #include "xgalois/utils/field.hpp"
 #include "xgalois/utils/math.hpp"
 
@@ -37,6 +38,7 @@ class GaloisFieldPrime : public GaloisFieldBase<ElementType> {
   __extension__ using u128 = unsigned __int128;
 
   static constexpr uint64_t kMaxPrime = (uint64_t{1} << 63) - 1;
+  static constexpr bool kSimdU32Capable = std::is_same_v<ElementType, uint32_t>;
 
  public:
   explicit GaloisFieldPrime(ElementType prime, const std::string &rep = "int",
@@ -75,6 +77,15 @@ class GaloisFieldPrime : public GaloisFieldBase<ElementType> {
     if (p64_ == 2) {
       generator_.store(static_cast<ElementType>(1), std::memory_order_relaxed);
     }
+
+    // 32-bit storage with an odd prime < 2^31 uses the vectorized
+    // Shoup/Montgomery bulk kernels (xg::simd::GfPrimeU32*Array).
+    if constexpr (kSimdU32Capable) {
+      if (simd::GfPrimeU32Supported(p64_)) {
+        simd_u32_ = true;
+        simd_params_ = simd::MakeGfPrimeU32Params(static_cast<uint32_t>(p64_));
+      }
+    }
   }
 
   GaloisFieldPrime(const GaloisFieldPrime &other)
@@ -83,6 +94,8 @@ class GaloisFieldPrime : public GaloisFieldBase<ElementType> {
         barrett_mu_64_(other.barrett_mu_64_),
         barrett_mu_128_(other.barrett_mu_128_),
         barrett_shift_(other.barrett_shift_),
+        simd_u32_(other.simd_u32_),
+        simd_params_(other.simd_params_),
         representation_(other.representation_.load(std::memory_order_relaxed)),
         generator_(other.generator_.load(std::memory_order_acquire)),
         generator_name_(other.generator_name_) {}
@@ -94,6 +107,8 @@ class GaloisFieldPrime : public GaloisFieldBase<ElementType> {
       barrett_mu_64_ = other.barrett_mu_64_;
       barrett_mu_128_ = other.barrett_mu_128_;
       barrett_shift_ = other.barrett_shift_;
+      simd_u32_ = other.simd_u32_;
+      simd_params_ = other.simd_params_;
       representation_.store(
           other.representation_.load(std::memory_order_relaxed),
           std::memory_order_relaxed);
@@ -552,6 +567,12 @@ class GaloisFieldPrime : public GaloisFieldBase<ElementType> {
     if (a.size() != n || b.size() != n) {
       throw std::invalid_argument("AddArray: span sizes must match.");
     }
+    if constexpr (kSimdU32Capable) {
+      if (simd_u32_) {
+        simd::GfPrimeU32AddArray(dst, a, b, simd_params_);
+        return;
+      }
+    }
     ElementType *out = dst.data();
     const ElementType *pa = a.data();
     const ElementType *pb = b.data();
@@ -570,6 +591,12 @@ class GaloisFieldPrime : public GaloisFieldBase<ElementType> {
     if (a.size() != n || b.size() != n) {
       throw std::invalid_argument("SubArray: span sizes must match.");
     }
+    if constexpr (kSimdU32Capable) {
+      if (simd_u32_) {
+        simd::GfPrimeU32SubArray(dst, a, b, simd_params_);
+        return;
+      }
+    }
     ElementType *out = dst.data();
     const ElementType *pa = a.data();
     const ElementType *pb = b.data();
@@ -586,6 +613,12 @@ class GaloisFieldPrime : public GaloisFieldBase<ElementType> {
     const size_t n = dst.size();
     if (a.size() != n || b.size() != n) {
       throw std::invalid_argument("MulArray: span sizes must match.");
+    }
+    if constexpr (kSimdU32Capable) {
+      if (simd_u32_) {
+        simd::GfPrimeU32MulArray(dst, a, b, simd_params_);
+        return;
+      }
     }
     ElementType *out = dst.data();
     const ElementType *pa = a.data();
@@ -611,6 +644,13 @@ class GaloisFieldPrime : public GaloisFieldBase<ElementType> {
       std::fill(out, out + n, static_cast<ElementType>(0));
       return;
     }
+    if constexpr (kSimdU32Capable) {
+      if (simd_u32_) {
+        simd::GfPrimeU32ScalarMulArray(dst, a, static_cast<uint32_t>(sv),
+                                       simd_params_);
+        return;
+      }
+    }
     if (sv == 1) {
       for (size_t i = 0; i < n; ++i) {
         out[i] =
@@ -631,6 +671,14 @@ class GaloisFieldPrime : public GaloisFieldBase<ElementType> {
       throw std::invalid_argument("FmaArray: span sizes must match.");
     }
     const uint64_t sv = Reduce64(static_cast<uint64_t>(scalar));
+    if constexpr (kSimdU32Capable) {
+      if (simd_u32_) {
+        // sv == 0 only canonicalizes dst, which the kernel also does.
+        simd::GfPrimeU32FmaArray(dst, a, static_cast<uint32_t>(sv),
+                                 simd_params_);
+        return;
+      }
+    }
     ElementType *out = dst.data();
     const ElementType *pa = a.data();
     const uint64_t p = p64_;
@@ -911,6 +959,8 @@ class GaloisFieldPrime : public GaloisFieldBase<ElementType> {
   uint64_t barrett_mu_64_;
   uint64_t barrett_mu_128_;
   unsigned barrett_shift_;
+  bool simd_u32_ = false;
+  simd::GfPrimeU32Params simd_params_{};
   std::atomic<FieldRepresentation> representation_;
   mutable std::atomic<ElementType> generator_;
   std::string generator_name_;
@@ -1078,6 +1128,13 @@ class GaloisFieldPrimeTable final : public GaloisFieldPrime<ElementType> {
 
   void MulArray(std::span<ElementType> dst, std::span<const ElementType> a,
                 std::span<const ElementType> b) const override {
+    if constexpr (GaloisFieldPrime<ElementType>::kSimdU32Capable) {
+      // The vectorized Shoup/Montgomery kernels beat the log/antilog gathers.
+      if (this->simd_u32_) {
+        GaloisFieldPrime<ElementType>::MulArray(dst, a, b);
+        return;
+      }
+    }
     const size_t n = dst.size();
     if (a.size() != n || b.size() != n) {
       throw std::invalid_argument("MulArray: span sizes must match.");
@@ -1099,6 +1156,13 @@ class GaloisFieldPrimeTable final : public GaloisFieldPrime<ElementType> {
   void ScalarMulArray(std::span<ElementType> dst,
                       std::span<const ElementType> a,
                       const ElementType &scalar) const override {
+    if constexpr (GaloisFieldPrime<ElementType>::kSimdU32Capable) {
+      // The vectorized Shoup/Montgomery kernels beat the log/antilog gathers.
+      if (this->simd_u32_) {
+        GaloisFieldPrime<ElementType>::ScalarMulArray(dst, a, scalar);
+        return;
+      }
+    }
     const size_t n = dst.size();
     if (a.size() != n) {
       throw std::invalid_argument("ScalarMulArray: span sizes must match.");
@@ -1128,6 +1192,13 @@ class GaloisFieldPrimeTable final : public GaloisFieldPrime<ElementType> {
 
   void FmaArray(std::span<ElementType> dst, std::span<const ElementType> a,
                 const ElementType &scalar) const override {
+    if constexpr (GaloisFieldPrime<ElementType>::kSimdU32Capable) {
+      // The vectorized Shoup/Montgomery kernels beat the log/antilog gathers.
+      if (this->simd_u32_) {
+        GaloisFieldPrime<ElementType>::FmaArray(dst, a, scalar);
+        return;
+      }
+    }
     const size_t n = dst.size();
     if (a.size() != n) {
       throw std::invalid_argument("FmaArray: span sizes must match.");

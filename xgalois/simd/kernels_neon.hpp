@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "xgalois/simd/lut_types.hpp"
+#include "xgalois/simd/prime_u32.hpp"
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -457,6 +458,183 @@ inline void GfPrimeSubArray(std::span<uint64_t> dst,
     const uint64_t av = a_ptr[i];
     const uint64_t bv = b_ptr[i];
     dst_ptr[i] = (av >= bv) ? (av - bv) : (av + (mod - bv));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 32-bit prime-field kernels (odd p < 2^31, see GfPrimeU32Params).
+// Inputs may be any uint32 value; outputs are canonical; dst may alias.
+// ---------------------------------------------------------------------------
+namespace detail {
+
+inline uint32x4_t PrimeMulHiU32(uint32x4_t a, uint32x4_t b) {
+  const uint64x2_t lo = vmull_u32(vget_low_u32(a), vget_low_u32(b));
+  const uint64x2_t hi = vmull_high_u32(a, b);
+  return vuzp2q_u32(vreinterpretq_u32_u64(lo), vreinterpretq_u32_u64(hi));
+}
+
+inline uint32x4_t PrimeCondSub(uint32x4_t r, uint32x4_t p) {
+  return vminq_u32(r, vsubq_u32(r, p));
+}
+
+inline uint32x4_t PrimeShoupMul(uint32x4_t a, uint32x4_t w, uint32x4_t ws,
+                                uint32x4_t p) {
+  const uint32x4_t q = PrimeMulHiU32(a, ws);
+  return PrimeCondSub(vsubq_u32(vmulq_u32(a, w), vmulq_u32(q, p)), p);
+}
+
+inline bool PrimeAnyGe(uint32x4_t x, uint32x4_t p) {
+  return vmaxvq_u32(vcgeq_u32(x, p)) != 0;
+}
+
+inline uint32x4_t PrimeReduce(uint32x4_t x, uint32x4_t one_shoup,
+                              uint32x4_t p) {
+  const uint32x4_t q = PrimeMulHiU32(x, one_shoup);
+  return PrimeCondSub(vsubq_u32(x, vmulq_u32(q, p)), p);
+}
+
+inline uint32x4_t PrimeCanonical(uint32x4_t x, uint32x4_t one_shoup,
+                                 uint32x4_t p) {
+  return PrimeAnyGe(x, p) ? PrimeReduce(x, one_shoup, p) : x;
+}
+
+// Montgomery REDC(a * b) in [0, 2p) for a * b < p * 2^32.
+inline uint32x4_t PrimeMontMul(uint32x4_t a, uint32x4_t b, uint32x4_t p,
+                               uint32x4_t pni) {
+  const uint64x2_t x_lo = vmull_u32(vget_low_u32(a), vget_low_u32(b));
+  const uint64x2_t x_hi = vmull_high_u32(a, b);
+  const uint32x4_t m = vmulq_u32(
+      vuzp1q_u32(vreinterpretq_u32_u64(x_lo), vreinterpretq_u32_u64(x_hi)),
+      pni);
+  const uint64x2_t t_lo =
+      vaddq_u64(x_lo, vmull_u32(vget_low_u32(m), vget_low_u32(p)));
+  const uint64x2_t t_hi = vaddq_u64(x_hi, vmull_high_u32(m, p));
+  return vuzp2q_u32(vreinterpretq_u32_u64(t_lo), vreinterpretq_u32_u64(t_hi));
+}
+
+}  // namespace detail
+
+inline void GfPrimeU32AddArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a,
+                               std::span<const uint32_t> b,
+                               const GfPrimeU32Params& c) {
+  if (dst.size() != a.size() || dst.size() != b.size()) {
+    throw std::invalid_argument("GfPrimeU32AddArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  const uint32x4_t vp = vdupq_n_u32(c.p);
+  const uint32x4_t v1s = vdupq_n_u32(c.one_shoup);
+  std::size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    uint32x4_t va = vld1q_u32(a.data() + i);
+    uint32x4_t vb = vld1q_u32(b.data() + i);
+    if (detail::PrimeAnyGe(vmaxq_u32(va, vb), vp)) {
+      va = detail::PrimeReduce(va, v1s, vp);
+      vb = detail::PrimeReduce(vb, v1s, vp);
+    }
+    vst1q_u32(dst.data() + i, detail::PrimeCondSub(vaddq_u32(va, vb), vp));
+  }
+  for (; i < n; ++i) {
+    dst[i] = simd::detail::PrimeU32Add(a[i], b[i], c);
+  }
+}
+
+inline void GfPrimeU32SubArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a,
+                               std::span<const uint32_t> b,
+                               const GfPrimeU32Params& c) {
+  if (dst.size() != a.size() || dst.size() != b.size()) {
+    throw std::invalid_argument("GfPrimeU32SubArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  const uint32x4_t vp = vdupq_n_u32(c.p);
+  const uint32x4_t v1s = vdupq_n_u32(c.one_shoup);
+  std::size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    uint32x4_t va = vld1q_u32(a.data() + i);
+    uint32x4_t vb = vld1q_u32(b.data() + i);
+    if (detail::PrimeAnyGe(vmaxq_u32(va, vb), vp)) {
+      va = detail::PrimeReduce(va, v1s, vp);
+      vb = detail::PrimeReduce(vb, v1s, vp);
+    }
+    const uint32x4_t d = vsubq_u32(va, vb);
+    vst1q_u32(dst.data() + i, vminq_u32(d, vaddq_u32(d, vp)));
+  }
+  for (; i < n; ++i) {
+    dst[i] = simd::detail::PrimeU32Sub(a[i], b[i], c);
+  }
+}
+
+inline void GfPrimeU32MulArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a,
+                               std::span<const uint32_t> b,
+                               const GfPrimeU32Params& c) {
+  if (dst.size() != a.size() || dst.size() != b.size()) {
+    throw std::invalid_argument("GfPrimeU32MulArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  const uint32x4_t vp = vdupq_n_u32(c.p);
+  const uint32x4_t v1s = vdupq_n_u32(c.one_shoup);
+  const uint32x4_t vpni = vdupq_n_u32(c.p_neg_inv);
+  const uint32x4_t vr2 = vdupq_n_u32(c.r2);
+  std::size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    const uint32x4_t va = vld1q_u32(a.data() + i);
+    const uint32x4_t vb =
+        detail::PrimeCanonical(vld1q_u32(b.data() + i), v1s, vp);
+    const uint32x4_t t = detail::PrimeMontMul(va, vb, vp, vpni);
+    vst1q_u32(dst.data() + i,
+              detail::PrimeCondSub(detail::PrimeMontMul(t, vr2, vp, vpni), vp));
+  }
+  for (; i < n; ++i) {
+    dst[i] = simd::detail::PrimeU32Mul(a[i], b[i], c);
+  }
+}
+
+inline void GfPrimeU32ScalarMulArray(std::span<uint32_t> dst,
+                                     std::span<const uint32_t> a, uint32_t w,
+                                     const GfPrimeU32Params& c) {
+  if (dst.size() != a.size()) {
+    throw std::invalid_argument(
+        "GfPrimeU32ScalarMulArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  const uint32_t ws = GfPrimeU32Shoup(w, c.p);
+  const uint32x4_t vp = vdupq_n_u32(c.p);
+  const uint32x4_t vw = vdupq_n_u32(w);
+  const uint32x4_t vws = vdupq_n_u32(ws);
+  std::size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    vst1q_u32(dst.data() + i,
+              detail::PrimeShoupMul(vld1q_u32(a.data() + i), vw, vws, vp));
+  }
+  for (; i < n; ++i) {
+    dst[i] = simd::detail::ShoupMulU32(a[i], w, ws, c.p);
+  }
+}
+
+inline void GfPrimeU32FmaArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a, uint32_t w,
+                               const GfPrimeU32Params& c) {
+  if (dst.size() != a.size()) {
+    throw std::invalid_argument("GfPrimeU32FmaArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  const uint32_t ws = GfPrimeU32Shoup(w, c.p);
+  const uint32x4_t vp = vdupq_n_u32(c.p);
+  const uint32x4_t v1s = vdupq_n_u32(c.one_shoup);
+  const uint32x4_t vw = vdupq_n_u32(w);
+  const uint32x4_t vws = vdupq_n_u32(ws);
+  std::size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    const uint32x4_t vd =
+        detail::PrimeCanonical(vld1q_u32(dst.data() + i), v1s, vp);
+    const uint32x4_t prod =
+        detail::PrimeShoupMul(vld1q_u32(a.data() + i), vw, vws, vp);
+    vst1q_u32(dst.data() + i, detail::PrimeCondSub(vaddq_u32(vd, prod), vp));
+  }
+  for (; i < n; ++i) {
+    dst[i] = simd::detail::PrimeU32Fma(dst[i], a[i], w, ws, c);
   }
 }
 
