@@ -1,7 +1,7 @@
-// Verifies that the binary-field bulk operations (AddArray, SubArray, MulArray,
-// ScalarMulArray, FmaArray), which are routed through the runtime-dispatched
-// xg::simd kernels, agree element-wise with the scalar Add / Mul reference on
-// every ISA level the host can execute.
+// Verifies that the binary- and prime-field bulk operations (AddArray,
+// SubArray, MulArray, ScalarMulArray, FmaArray), which are routed through the
+// runtime-dispatched xg::simd kernels, agree element-wise with a scalar
+// reference on every ISA level the host can execute.
 
 #include <gtest/gtest.h>
 
@@ -15,6 +15,7 @@
 
 #include "xgalois/field/gf_base.hpp"
 #include "xgalois/field/gf_binary.hpp"
+#include "xgalois/field/gf_prime.hpp"
 #include "xgalois/simd/dispatch.hpp"
 
 namespace {
@@ -23,6 +24,8 @@ using xg::GaloisFieldBase;
 using xg::GF2X;
 using xg::GF2XLOG;
 using xg::GF2XZECH;
+using xg::GFP;
+using xg::GFPLOG;
 using xg::simd::DetectIsaLevel;
 using xg::simd::IsaLevel;
 using xg::simd::IsaLevelName;
@@ -217,6 +220,118 @@ TEST(SimdFieldIntegrationTest, ZechLogFieldUnaffected) {
   // they must keep their own bulk implementations.
   GF2XZECH<uint8_t> field(8);
   CheckBulkOps<uint8_t>(field, "GF2XZECH<u8> m=8", true);
+}
+
+// Prime fields: bulk ops accept non-canonical inputs (any storage value) and
+// return canonical results. Checks against an exact 128-bit reference and,
+// for canonical inputs, against the element-wise field operations.
+template <typename T>
+void CheckPrimeBulkOps(const GaloisFieldBase<T>& field,
+                       const std::string& label) {
+  __extension__ using U128 = unsigned __int128;
+  const uint64_t p = field.Characteristic();
+  std::mt19937_64 rng(0xBADC0DEu ^ p);
+  const auto gen = [&]() -> T {
+    const uint64_t r = rng();
+    switch (r % 8) {
+      case 0:
+        return static_cast<T>(r >> 7);  // arbitrary storage value
+      case 1:
+        return static_cast<T>(~T{0});
+      default:
+        return static_cast<T>((r >> 7) % p);
+    }
+  };
+  const auto canon = [&](T x) { return static_cast<uint64_t>(x) % p; };
+  const auto mulmod = [&](uint64_t x, uint64_t y) {
+    return static_cast<T>(static_cast<U128>(x) * y % p);
+  };
+  const auto addmod = [&](uint64_t x, uint64_t y) {
+    return static_cast<T>((static_cast<U128>(x) + y) % p);
+  };
+
+  for (const IsaLevel level : SupportedIsaLevels()) {
+    ScopedIsaOverride guard(level);
+    SCOPED_TRACE(label + " @ " + std::string(IsaLevelName(level)));
+
+    for (const std::size_t n : kSizes) {
+      SCOPED_TRACE("n=" + std::to_string(n));
+      std::vector<T> a(n), b(n), acc0(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        a[i] = gen();
+        b[i] = gen();
+        acc0[i] = gen();
+      }
+      std::vector<T> add_ref(n), sub_ref(n), mul_ref(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        add_ref[i] = addmod(canon(a[i]), canon(b[i]));
+        sub_ref[i] = addmod(canon(a[i]), p - canon(b[i]));
+        mul_ref[i] = mulmod(canon(a[i]), canon(b[i]));
+        if (canon(a[i]) == a[i] && canon(b[i]) == b[i]) {
+          ASSERT_EQ(field.Add(a[i], b[i]), add_ref[i]);
+          ASSERT_EQ(field.Sub(a[i], b[i]), sub_ref[i]);
+          ASSERT_EQ(field.Mul(a[i], b[i]), mul_ref[i]);
+        }
+      }
+
+      std::vector<T> out(n);
+      field.AddArray(out, a, b);
+      EXPECT_EQ(out, add_ref) << "AddArray";
+      field.SubArray(out, a, b);
+      EXPECT_EQ(out, sub_ref) << "SubArray";
+      field.MulArray(out, a, b);
+      EXPECT_EQ(out, mul_ref) << "MulArray";
+
+      std::vector<T> inplace = a;
+      field.SubArray(inplace, inplace, b);
+      EXPECT_EQ(inplace, sub_ref) << "SubArray in-place";
+      inplace = a;
+      field.MulArray(inplace, inplace, b);
+      EXPECT_EQ(inplace, mul_ref) << "MulArray in-place";
+
+      // Scalars: 0, 1, p - 1, a non-canonical one, and random ones.
+      std::vector<T> scalars = {T{0}, T{1}, static_cast<T>(p - 1),
+                                static_cast<T>(~T{0})};
+      for (int i = 0; i < 4; ++i) {
+        scalars.push_back(static_cast<T>(rng() % p));
+      }
+      for (const T s : scalars) {
+        std::vector<T> smul_ref(n), fma_ref(n);
+        for (std::size_t i = 0; i < n; ++i) {
+          smul_ref[i] = mulmod(canon(a[i]), canon(s));
+          fma_ref[i] = addmod(canon(acc0[i]), smul_ref[i]);
+        }
+        field.ScalarMulArray(out, a, s);
+        ASSERT_EQ(out, smul_ref) << "ScalarMulArray s=" << +s;
+        std::vector<T> acc = acc0;
+        field.FmaArray(acc, a, s);
+        ASSERT_EQ(acc, fma_ref) << "FmaArray s=" << +s;
+      }
+    }
+  }
+}
+
+TEST(SimdFieldIntegrationTest, PrimeFieldUint32Kernels) {
+  // Odd primes < 2^31 with 32-bit storage take the Shoup/Montgomery kernels.
+  for (uint32_t p :
+       {3u, 5u, 251u, 65521u, 998244353u, 2013265921u, 2147483647u}) {
+    GFP<uint32_t> field(p);
+    CheckPrimeBulkOps<uint32_t>(field, "GFP<u32> p=" + std::to_string(p));
+  }
+  GFPLOG<uint32_t> log(65521u);
+  CheckPrimeBulkOps<uint32_t>(log, "GFPLOG<u32> p=65521");
+}
+
+TEST(SimdFieldIntegrationTest, PrimeFieldScalarFallbacks) {
+  // p = 2, p >= 2^31 and non-32-bit storage keep the scalar Barrett code.
+  GFP<uint32_t> two(2u);
+  CheckPrimeBulkOps<uint32_t>(two, "GFP<u32> p=2");
+  GFP<uint32_t> big(4294967291u);
+  CheckPrimeBulkOps<uint32_t>(big, "GFP<u32> p=2^32-5");
+  GFP<uint16_t> f16(65521u);
+  CheckPrimeBulkOps<uint16_t>(f16, "GFP<u16> p=65521");
+  GFP<uint64_t> f64(2305843009213693951ULL);
+  CheckPrimeBulkOps<uint64_t>(f64, "GFP<u64> p=2^61-1");
 }
 
 }  // namespace

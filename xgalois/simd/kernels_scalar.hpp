@@ -14,6 +14,7 @@
 #include "xgalois/simd/kernels_avx512.hpp"
 #include "xgalois/simd/kernels_neon.hpp"
 #include "xgalois/simd/lut_types.hpp"
+#include "xgalois/simd/prime_u32.hpp"
 
 namespace xg {
 namespace simd {
@@ -411,6 +412,71 @@ inline void Gf216LutFmaArray(std::span<uint16_t> dst,
   }
 }
 
+// 32-bit prime-field kernels (see GfPrimeU32Params). Inputs may be any uint32
+// value; outputs are canonical. dst may alias any input.
+inline void GfPrimeU32AddArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a,
+                               std::span<const uint32_t> b,
+                               const GfPrimeU32Params& c) {
+  if (dst.size() != a.size() || dst.size() != b.size()) {
+    throw std::invalid_argument("GfPrimeU32AddArray: span sizes must match");
+  }
+  for (std::size_t i = 0; i < dst.size(); ++i) {
+    dst[i] = simd::detail::PrimeU32Add(a[i], b[i], c);
+  }
+}
+
+inline void GfPrimeU32SubArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a,
+                               std::span<const uint32_t> b,
+                               const GfPrimeU32Params& c) {
+  if (dst.size() != a.size() || dst.size() != b.size()) {
+    throw std::invalid_argument("GfPrimeU32SubArray: span sizes must match");
+  }
+  for (std::size_t i = 0; i < dst.size(); ++i) {
+    dst[i] = simd::detail::PrimeU32Sub(a[i], b[i], c);
+  }
+}
+
+inline void GfPrimeU32MulArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a,
+                               std::span<const uint32_t> b,
+                               const GfPrimeU32Params& c) {
+  if (dst.size() != a.size() || dst.size() != b.size()) {
+    throw std::invalid_argument("GfPrimeU32MulArray: span sizes must match");
+  }
+  for (std::size_t i = 0; i < dst.size(); ++i) {
+    dst[i] = simd::detail::PrimeU32Mul(a[i], b[i], c);
+  }
+}
+
+// `w` must be canonical (w < p).
+inline void GfPrimeU32ScalarMulArray(std::span<uint32_t> dst,
+                                     std::span<const uint32_t> a, uint32_t w,
+                                     const GfPrimeU32Params& c) {
+  if (dst.size() != a.size()) {
+    throw std::invalid_argument(
+        "GfPrimeU32ScalarMulArray: span sizes must match");
+  }
+  const uint32_t ws = GfPrimeU32Shoup(w, c.p);
+  for (std::size_t i = 0; i < dst.size(); ++i) {
+    dst[i] = simd::detail::ShoupMulU32(a[i], w, ws, c.p);
+  }
+}
+
+// dst[i] = dst[i] + w * a[i]. `w` must be canonical (w < p).
+inline void GfPrimeU32FmaArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a, uint32_t w,
+                               const GfPrimeU32Params& c) {
+  if (dst.size() != a.size()) {
+    throw std::invalid_argument("GfPrimeU32FmaArray: span sizes must match");
+  }
+  const uint32_t ws = GfPrimeU32Shoup(w, c.p);
+  for (std::size_t i = 0; i < dst.size(); ++i) {
+    dst[i] = simd::detail::PrimeU32Fma(dst[i], a[i], w, ws, c);
+  }
+}
+
 }  // namespace scalar
 
 // Top-level runtime-dispatched entrypoints in xg::simd.
@@ -737,6 +803,122 @@ inline void GfPrimeMulShoupArray(std::span<uint64_t> dst,
     case IsaLevel::kScalar:
     default:
       scalar::GfPrimeMulShoupArray(dst, a, b, b_shoup, mod);
+      return;
+  }
+}
+
+// 32-bit prime-field kernels (odd primes p < 2^31, see GfPrimeU32Params).
+// Inputs may be any uint32 value; outputs are canonical. AVX-512 hosts use
+// the AVX2 kernels.
+inline void GfPrimeU32AddArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a,
+                               std::span<const uint32_t> b,
+                               const GfPrimeU32Params& c) {
+  switch (GetActiveIsaLevel()) {
+#if XGALOIS_SIMD_HAS_AVX2
+    case IsaLevel::kAvx512Gfni:
+    case IsaLevel::kAvx2:
+      avx2::GfPrimeU32AddArray(dst, a, b, c);
+      return;
+#endif
+#if XGALOIS_SIMD_HAS_NEON
+    case IsaLevel::kNeonPmull:
+    case IsaLevel::kNeon:
+      neon::GfPrimeU32AddArray(dst, a, b, c);
+      return;
+#endif
+    default:
+      scalar::GfPrimeU32AddArray(dst, a, b, c);
+      return;
+  }
+}
+
+inline void GfPrimeU32SubArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a,
+                               std::span<const uint32_t> b,
+                               const GfPrimeU32Params& c) {
+  switch (GetActiveIsaLevel()) {
+#if XGALOIS_SIMD_HAS_AVX2
+    case IsaLevel::kAvx512Gfni:
+    case IsaLevel::kAvx2:
+      avx2::GfPrimeU32SubArray(dst, a, b, c);
+      return;
+#endif
+#if XGALOIS_SIMD_HAS_NEON
+    case IsaLevel::kNeonPmull:
+    case IsaLevel::kNeon:
+      neon::GfPrimeU32SubArray(dst, a, b, c);
+      return;
+#endif
+    default:
+      scalar::GfPrimeU32SubArray(dst, a, b, c);
+      return;
+  }
+}
+
+inline void GfPrimeU32MulArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a,
+                               std::span<const uint32_t> b,
+                               const GfPrimeU32Params& c) {
+  switch (GetActiveIsaLevel()) {
+#if XGALOIS_SIMD_HAS_AVX2
+    case IsaLevel::kAvx512Gfni:
+    case IsaLevel::kAvx2:
+      avx2::GfPrimeU32MulArray(dst, a, b, c);
+      return;
+#endif
+#if XGALOIS_SIMD_HAS_NEON
+    case IsaLevel::kNeonPmull:
+    case IsaLevel::kNeon:
+      neon::GfPrimeU32MulArray(dst, a, b, c);
+      return;
+#endif
+    default:
+      scalar::GfPrimeU32MulArray(dst, a, b, c);
+      return;
+  }
+}
+
+inline void GfPrimeU32ScalarMulArray(std::span<uint32_t> dst,
+                                     std::span<const uint32_t> a, uint32_t w,
+                                     const GfPrimeU32Params& c) {
+  switch (GetActiveIsaLevel()) {
+#if XGALOIS_SIMD_HAS_AVX2
+    case IsaLevel::kAvx512Gfni:
+    case IsaLevel::kAvx2:
+      avx2::GfPrimeU32ScalarMulArray(dst, a, w, c);
+      return;
+#endif
+#if XGALOIS_SIMD_HAS_NEON
+    case IsaLevel::kNeonPmull:
+    case IsaLevel::kNeon:
+      neon::GfPrimeU32ScalarMulArray(dst, a, w, c);
+      return;
+#endif
+    default:
+      scalar::GfPrimeU32ScalarMulArray(dst, a, w, c);
+      return;
+  }
+}
+
+inline void GfPrimeU32FmaArray(std::span<uint32_t> dst,
+                               std::span<const uint32_t> a, uint32_t w,
+                               const GfPrimeU32Params& c) {
+  switch (GetActiveIsaLevel()) {
+#if XGALOIS_SIMD_HAS_AVX2
+    case IsaLevel::kAvx512Gfni:
+    case IsaLevel::kAvx2:
+      avx2::GfPrimeU32FmaArray(dst, a, w, c);
+      return;
+#endif
+#if XGALOIS_SIMD_HAS_NEON
+    case IsaLevel::kNeonPmull:
+    case IsaLevel::kNeon:
+      neon::GfPrimeU32FmaArray(dst, a, w, c);
+      return;
+#endif
+    default:
+      scalar::GfPrimeU32FmaArray(dst, a, w, c);
       return;
   }
 }

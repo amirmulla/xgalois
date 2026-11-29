@@ -49,6 +49,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of 30 (8-bit) or 60 (16-bit) full multiplications. This makes
   short rows much cheaper; for example, GF(2^8) `Linalg_GF256_Dot/128` is
   about 9× faster than with SIMD kernels alone.
+- Prime fields with 32-bit storage (`GFP<uint32_t>`, `GFPLOG<uint32_t>`, odd
+  p < 2^31): all five bulk operations use new vectorized kernels
+  `xg::simd::GfPrimeU32{Add,Sub,Mul,ScalarMul,Fma}Array` (scalar, AVX2,
+  NEON). They use Shoup multiplication for a fixed scalar and a double
+  Montgomery step for `MulArray`. Inputs may still be non-canonical. On AVX2,
+  Add/Sub/ScalarMul/Fma are about 4–6× faster and `MulArray` about 2× faster
+  (dense polynomial multiply about 2×, division about 3.6×);
+  `GFPLOG` bulk multiplies now skip the log/antilog gathers (about 3–5×).
+  p = 2, p ≥ 2^31 and other storage widths keep the scalar Barrett code.
 
 ## [1.0.0] - 2026-11-22
 

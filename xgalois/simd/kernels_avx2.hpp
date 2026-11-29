@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "xgalois/simd/lut_types.hpp"
+#include "xgalois/simd/prime_u32.hpp"
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -510,6 +511,215 @@ __attribute__((target("avx2"))) inline void GfPrimeSubArray(
     const uint64_t av = a_ptr[i];
     const uint64_t bv = b_ptr[i];
     dst_ptr[i] = (av >= bv) ? (av - bv) : (av + (mod - bv));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 32-bit prime-field kernels (odd p < 2^31, see GfPrimeU32Params).
+// Inputs may be any uint32 value; outputs are canonical; dst may alias.
+// ---------------------------------------------------------------------------
+namespace detail {
+
+// High 32 bits of the eight 32x32 -> 64-bit lane products.
+__attribute__((target("avx2"))) inline __m256i PrimeMulHiU32(__m256i a,
+                                                             __m256i b) {
+  const __m256i even = _mm256_srli_epi64(_mm256_mul_epu32(a, b), 32);
+  const __m256i odd =
+      _mm256_mul_epu32(_mm256_srli_epi64(a, 32), _mm256_srli_epi64(b, 32));
+  return _mm256_blend_epi32(even, odd, 0xAA);
+}
+
+// r in [0, 2p) -> r mod p.
+__attribute__((target("avx2"))) inline __m256i PrimeCondSub(__m256i r,
+                                                            __m256i p) {
+  return _mm256_min_epu32(r, _mm256_sub_epi32(r, p));
+}
+
+// a * w mod p for any a, canonical w (ws = Shoup(w)).
+__attribute__((target("avx2"))) inline __m256i PrimeShoupMul(__m256i a,
+                                                             __m256i w,
+                                                             __m256i ws,
+                                                             __m256i p) {
+  const __m256i q = PrimeMulHiU32(a, ws);
+  return PrimeCondSub(
+      _mm256_sub_epi32(_mm256_mullo_epi32(a, w), _mm256_mullo_epi32(q, p)), p);
+}
+
+// Lanes >= p, as an all-ones mask.
+__attribute__((target("avx2"))) inline __m256i PrimeGeMask(__m256i x,
+                                                           __m256i p) {
+  return _mm256_cmpeq_epi32(_mm256_max_epu32(x, p), x);
+}
+
+// x mod p for any x (Shoup with w = 1). Callers skip it when no lane is >= p.
+__attribute__((target("avx2"))) inline __m256i PrimeReduce(__m256i x,
+                                                           __m256i one_shoup,
+                                                           __m256i p) {
+  const __m256i q = PrimeMulHiU32(x, one_shoup);
+  return PrimeCondSub(_mm256_sub_epi32(x, _mm256_mullo_epi32(q, p)), p);
+}
+
+__attribute__((target("avx2"))) inline __m256i PrimeCanonical(__m256i x,
+                                                              __m256i one_shoup,
+                                                              __m256i p) {
+  const __m256i ge = PrimeGeMask(x, p);
+  return _mm256_testz_si256(ge, ge) ? x : PrimeReduce(x, one_shoup, p);
+}
+
+// Montgomery REDC(a * b) in [0, 2p) for a * b < p * 2^32.
+__attribute__((target("avx2"))) inline __m256i PrimeMontMul(__m256i a,
+                                                            __m256i b,
+                                                            __m256i p,
+                                                            __m256i pni) {
+  const __m256i x_e = _mm256_mul_epu32(a, b);
+  const __m256i x_o =
+      _mm256_mul_epu32(_mm256_srli_epi64(a, 32), _mm256_srli_epi64(b, 32));
+  const __m256i m_e = _mm256_mul_epu32(x_e, pni);
+  const __m256i m_o = _mm256_mul_epu32(x_o, pni);
+  const __m256i t_e = _mm256_add_epi64(x_e, _mm256_mul_epu32(m_e, p));
+  const __m256i t_o = _mm256_add_epi64(x_o, _mm256_mul_epu32(m_o, p));
+  return _mm256_blend_epi32(_mm256_srli_epi64(t_e, 32), t_o, 0xAA);
+}
+
+__attribute__((target("avx2"))) inline __m256i PrimeLoad(const uint32_t* p) {
+  return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+}
+
+__attribute__((target("avx2"))) inline void PrimeStore(uint32_t* p, __m256i v) {
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), v);
+}
+
+}  // namespace detail
+
+__attribute__((target("avx2"))) inline void GfPrimeU32AddArray(
+    std::span<uint32_t> dst, std::span<const uint32_t> a,
+    std::span<const uint32_t> b, const GfPrimeU32Params& c) {
+  if (dst.size() != a.size() || dst.size() != b.size()) {
+    throw std::invalid_argument("GfPrimeU32AddArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  const __m256i vp = _mm256_set1_epi32(static_cast<int>(c.p));
+  const __m256i v1s = _mm256_set1_epi32(static_cast<int>(c.one_shoup));
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256i va = detail::PrimeLoad(a.data() + i);
+    __m256i vb = detail::PrimeLoad(b.data() + i);
+    const __m256i ge = _mm256_or_si256(detail::PrimeGeMask(va, vp),
+                                       detail::PrimeGeMask(vb, vp));
+    if (!_mm256_testz_si256(ge, ge)) {
+      va = detail::PrimeReduce(va, v1s, vp);
+      vb = detail::PrimeReduce(vb, v1s, vp);
+    }
+    detail::PrimeStore(dst.data() + i,
+                       detail::PrimeCondSub(_mm256_add_epi32(va, vb), vp));
+  }
+  for (; i < n; ++i) {
+    dst[i] = simd::detail::PrimeU32Add(a[i], b[i], c);
+  }
+}
+
+__attribute__((target("avx2"))) inline void GfPrimeU32SubArray(
+    std::span<uint32_t> dst, std::span<const uint32_t> a,
+    std::span<const uint32_t> b, const GfPrimeU32Params& c) {
+  if (dst.size() != a.size() || dst.size() != b.size()) {
+    throw std::invalid_argument("GfPrimeU32SubArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  const __m256i vp = _mm256_set1_epi32(static_cast<int>(c.p));
+  const __m256i v1s = _mm256_set1_epi32(static_cast<int>(c.one_shoup));
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256i va = detail::PrimeLoad(a.data() + i);
+    __m256i vb = detail::PrimeLoad(b.data() + i);
+    const __m256i ge = _mm256_or_si256(detail::PrimeGeMask(va, vp),
+                                       detail::PrimeGeMask(vb, vp));
+    if (!_mm256_testz_si256(ge, ge)) {
+      va = detail::PrimeReduce(va, v1s, vp);
+      vb = detail::PrimeReduce(vb, v1s, vp);
+    }
+    // d = a - b wraps when a < b; then d + p is the (smaller) right answer.
+    const __m256i d = _mm256_sub_epi32(va, vb);
+    detail::PrimeStore(dst.data() + i,
+                       _mm256_min_epu32(d, _mm256_add_epi32(d, vp)));
+  }
+  for (; i < n; ++i) {
+    dst[i] = simd::detail::PrimeU32Sub(a[i], b[i], c);
+  }
+}
+
+__attribute__((target("avx2"))) inline void GfPrimeU32MulArray(
+    std::span<uint32_t> dst, std::span<const uint32_t> a,
+    std::span<const uint32_t> b, const GfPrimeU32Params& c) {
+  if (dst.size() != a.size() || dst.size() != b.size()) {
+    throw std::invalid_argument("GfPrimeU32MulArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  const __m256i vp = _mm256_set1_epi32(static_cast<int>(c.p));
+  const __m256i v1s = _mm256_set1_epi32(static_cast<int>(c.one_shoup));
+  const __m256i vpni = _mm256_set1_epi32(static_cast<int>(c.p_neg_inv));
+  const __m256i vr2 = _mm256_set1_epi32(static_cast<int>(c.r2));
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const __m256i va = detail::PrimeLoad(a.data() + i);
+    const __m256i vb =
+        detail::PrimeCanonical(detail::PrimeLoad(b.data() + i), v1s, vp);
+    // a*b < p*2^32 -> t = a*b/R in [0, 2p); t*R^2 < p*2^32 -> a*b mod p.
+    const __m256i t = detail::PrimeMontMul(va, vb, vp, vpni);
+    detail::PrimeStore(
+        dst.data() + i,
+        detail::PrimeCondSub(detail::PrimeMontMul(t, vr2, vp, vpni), vp));
+  }
+  for (; i < n; ++i) {
+    dst[i] = simd::detail::PrimeU32Mul(a[i], b[i], c);
+  }
+}
+
+__attribute__((target("avx2"))) inline void GfPrimeU32ScalarMulArray(
+    std::span<uint32_t> dst, std::span<const uint32_t> a, uint32_t w,
+    const GfPrimeU32Params& c) {
+  if (dst.size() != a.size()) {
+    throw std::invalid_argument(
+        "GfPrimeU32ScalarMulArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  const uint32_t ws = GfPrimeU32Shoup(w, c.p);
+  const __m256i vp = _mm256_set1_epi32(static_cast<int>(c.p));
+  const __m256i vw = _mm256_set1_epi32(static_cast<int>(w));
+  const __m256i vws = _mm256_set1_epi32(static_cast<int>(ws));
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    detail::PrimeStore(
+        dst.data() + i,
+        detail::PrimeShoupMul(detail::PrimeLoad(a.data() + i), vw, vws, vp));
+  }
+  for (; i < n; ++i) {
+    dst[i] = simd::detail::ShoupMulU32(a[i], w, ws, c.p);
+  }
+}
+
+__attribute__((target("avx2"))) inline void GfPrimeU32FmaArray(
+    std::span<uint32_t> dst, std::span<const uint32_t> a, uint32_t w,
+    const GfPrimeU32Params& c) {
+  if (dst.size() != a.size()) {
+    throw std::invalid_argument("GfPrimeU32FmaArray: span sizes must match");
+  }
+  const std::size_t n = dst.size();
+  const uint32_t ws = GfPrimeU32Shoup(w, c.p);
+  const __m256i vp = _mm256_set1_epi32(static_cast<int>(c.p));
+  const __m256i v1s = _mm256_set1_epi32(static_cast<int>(c.one_shoup));
+  const __m256i vw = _mm256_set1_epi32(static_cast<int>(w));
+  const __m256i vws = _mm256_set1_epi32(static_cast<int>(ws));
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const __m256i vd =
+        detail::PrimeCanonical(detail::PrimeLoad(dst.data() + i), v1s, vp);
+    const __m256i prod =
+        detail::PrimeShoupMul(detail::PrimeLoad(a.data() + i), vw, vws, vp);
+    detail::PrimeStore(dst.data() + i,
+                       detail::PrimeCondSub(_mm256_add_epi32(vd, prod), vp));
+  }
+  for (; i < n; ++i) {
+    dst[i] = simd::detail::PrimeU32Fma(dst[i], a[i], w, ws, c);
   }
 }
 

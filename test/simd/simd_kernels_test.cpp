@@ -617,4 +617,150 @@ TEST(SimdKernelsTest, GfPrimeAddSubArrayBitIdenticalAcrossSupportedIsas) {
   }
 }
 
+TEST(SimdKernelsTest, GfPrimeU32KernelsMatchExactReferenceAcrossSupportedIsas) {
+  constexpr uint32_t kPrimes[] = {3u,         5u,          65521u,
+                                  998244353u, 2013265921u, 2147483647u};
+  for (uint32_t p : kPrimes) {
+    const xg::simd::GfPrimeU32Params c = xg::simd::MakeGfPrimeU32Params(p);
+    EXPECT_EQ(static_cast<uint32_t>(p * c.p_neg_inv), 0xFFFFFFFFu) << p;
+    EXPECT_EQ(c.r2, static_cast<uint32_t>(((uint64_t{1} << 32) % p) *
+                                          ((uint64_t{1} << 32) % p) % p))
+        << p;
+  }
+  EXPECT_FALSE(xg::simd::GfPrimeU32Supported(2));
+  EXPECT_FALSE(xg::simd::GfPrimeU32Supported(uint64_t{1} << 31));
+  EXPECT_TRUE(xg::simd::GfPrimeU32Supported((uint64_t{1} << 31) - 1));
+
+  for (IsaLevel level : SupportedIsaLevels()) {
+    SCOPED_TRACE(std::string(IsaLevelName(level)));
+    ScopedIsaOverride guard(level);
+
+    for (uint32_t p : kPrimes) {
+      SCOPED_TRACE(p);
+      const xg::simd::GfPrimeU32Params c = xg::simd::MakeGfPrimeU32Params(p);
+      std::mt19937_64 rng(0x9F1E5ULL ^ p);
+      // Mostly canonical values (so whole vectors take the fast path), with
+      // occasional non-canonical ones including the extremes.
+      const auto gen = [&]() -> uint32_t {
+        const uint64_t r = rng();
+        switch (r % 16) {
+          case 0:
+            return static_cast<uint32_t>(r >> 32);
+          case 1: {
+            const uint32_t specials[] = {0u, p - 1, p, 2 * p - 1, 0xFFFFFFFFu};
+            return specials[(r >> 8) % 5];
+          }
+          default:
+            return static_cast<uint32_t>((r >> 32) % p);
+        }
+      };
+      const auto ref_mod = [&](uint64_t x) {
+        return static_cast<uint32_t>(x % p);
+      };
+
+      for (std::size_t n : kTestSizes) {
+        std::vector<uint32_t> a_buf(n + 2), b_buf(n + 2), d_buf(n + 2);
+        for (std::size_t i = 0; i < n + 2; ++i) {
+          a_buf[i] = gen();
+          b_buf[i] = gen();
+          d_buf[i] = gen();
+        }
+        // Offset by one element so the vector loads are unaligned.
+        const std::span<const uint32_t> a(a_buf.data() + 1, n);
+        const std::span<const uint32_t> b(b_buf.data() + 1, n);
+        const uint32_t w = (n == 0) ? 0u : ref_mod(b[0] ^ a_buf[0]);
+
+        std::vector<uint32_t> e_add(n), e_sub(n), e_mul(n), e_smul(n), e_fma(n);
+        for (std::size_t i = 0; i < n; ++i) {
+          const uint64_t ai = a[i] % p;
+          const uint64_t bi = b[i] % p;
+          e_add[i] = ref_mod(ai + bi);
+          e_sub[i] = ref_mod(ai + p - bi);
+          e_mul[i] = ref_mod(ai * bi);
+          e_smul[i] = ref_mod(ai * w);
+          e_fma[i] = ref_mod(d_buf[i + 1] % p + ai * w % p);
+        }
+
+        const auto check = [&](const char* name, auto&& fn,
+                               const std::vector<uint32_t>& expected) {
+          std::vector<uint32_t> out_buf(n + 2, 0xDEADBEEFu);
+          const std::span<uint32_t> out(out_buf.data() + 1, n);
+          fn(out);
+          ASSERT_EQ(std::vector<uint32_t>(out.begin(), out.end()), expected)
+              << name << " n=" << n;
+          EXPECT_EQ(out_buf[0], 0xDEADBEEFu) << name;
+          EXPECT_EQ(out_buf[n + 1], 0xDEADBEEFu) << name;
+        };
+        check(
+            "add",
+            [&](std::span<uint32_t> o) {
+              xg::simd::GfPrimeU32AddArray(o, a, b, c);
+            },
+            e_add);
+        check(
+            "sub",
+            [&](std::span<uint32_t> o) {
+              xg::simd::GfPrimeU32SubArray(o, a, b, c);
+            },
+            e_sub);
+        check(
+            "mul",
+            [&](std::span<uint32_t> o) {
+              xg::simd::GfPrimeU32MulArray(o, a, b, c);
+            },
+            e_mul);
+        check(
+            "smul",
+            [&](std::span<uint32_t> o) {
+              xg::simd::GfPrimeU32ScalarMulArray(o, a, w, c);
+            },
+            e_smul);
+
+        std::vector<uint32_t> fma_buf = d_buf;
+        const std::span<uint32_t> fma(fma_buf.data() + 1, n);
+        xg::simd::GfPrimeU32FmaArray(fma, a, w, c);
+        ASSERT_EQ(std::vector<uint32_t>(fma.begin(), fma.end()), e_fma)
+            << "fma n=" << n;
+        EXPECT_EQ(fma_buf[0], d_buf[0]);
+        EXPECT_EQ(fma_buf[n + 1], d_buf[n + 1]);
+
+        // In place: dst aliases the first input.
+        std::vector<uint32_t> ip(a.begin(), a.end());
+        xg::simd::GfPrimeU32MulArray(ip, ip, b, c);
+        ASSERT_EQ(ip, e_mul) << "in-place mul n=" << n;
+        ip.assign(a.begin(), a.end());
+        xg::simd::GfPrimeU32SubArray(ip, ip, b, c);
+        ASSERT_EQ(ip, e_sub) << "in-place sub n=" << n;
+        ip.assign(a.begin(), a.end());
+        xg::simd::GfPrimeU32ScalarMulArray(ip, ip, w, c);
+        ASSERT_EQ(ip, e_smul) << "in-place smul n=" << n;
+      }
+
+      // All-max inputs: every lane takes the reduction path.
+      std::vector<uint32_t> ones(37, 0xFFFFFFFFu), out(37);
+      const uint32_t m = static_cast<uint32_t>(0xFFFFFFFFull % p);
+      xg::simd::GfPrimeU32MulArray(out, ones, ones, c);
+      EXPECT_EQ(out, std::vector<uint32_t>(37, ref_mod(uint64_t{m} * m)));
+      xg::simd::GfPrimeU32AddArray(out, ones, ones, c);
+      EXPECT_EQ(out, std::vector<uint32_t>(37, ref_mod(uint64_t{m} + m)));
+      xg::simd::GfPrimeU32ScalarMulArray(out, ones, p - 1, c);
+      EXPECT_EQ(out, std::vector<uint32_t>(37, ref_mod(uint64_t{m} * (p - 1))));
+    }
+
+    const xg::simd::GfPrimeU32Params c = xg::simd::MakeGfPrimeU32Params(7);
+    std::vector<uint32_t> v1(16, 1);
+    std::vector<uint32_t> v2(15, 1);
+    EXPECT_THROW(xg::simd::GfPrimeU32AddArray(v2, v1, v1, c),
+                 std::invalid_argument);
+    EXPECT_THROW(xg::simd::GfPrimeU32SubArray(v1, v2, v1, c),
+                 std::invalid_argument);
+    EXPECT_THROW(xg::simd::GfPrimeU32MulArray(v1, v1, v2, c),
+                 std::invalid_argument);
+    EXPECT_THROW(xg::simd::GfPrimeU32ScalarMulArray(v2, v1, 3, c),
+                 std::invalid_argument);
+    EXPECT_THROW(xg::simd::GfPrimeU32FmaArray(v2, v1, 3, c),
+                 std::invalid_argument);
+  }
+}
+
 }  // namespace
